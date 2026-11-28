@@ -279,7 +279,29 @@ async def test_concurrent_contexts_and_independent_thermostats(instance):
 
 
 @pytest.mark.asyncio
-async def test_telemetry_and_stale_demand(instance, monkeypatch):
+async def test_demand_isolated_per_thermostat(instance):
+    hass = instance.hass
+    _, first, register_a = add_source(instance, "trv_a", "0x0011223344556677")
+    _, second, register_b = add_source(instance, "trv_b", "0x0011223344556688")
+    demand_a = register_a("sensor", "pi_heating_demand").entity_id
+    demand_b = register_b("sensor", "pi_heating_demand").entity_id
+    hass.states.async_set(demand_a, "0")
+    hass.states.async_set(demand_b, "73")
+    entry_a = (await flow(hass, first, valve_position=True))["result"]
+    entry_b = (await flow(hass, second, valve_position=True))["result"]
+    climate_a = entities(hass, entry_a)["climate"].entity_id
+    climate_b = entities(hass, entry_b)["climate"].entity_id
+    assert hass.states.get(climate_a).attributes["current_valve_position"] == 0
+    assert hass.states.get(climate_b).attributes["current_valve_position"] == 73
+    previous_b = hass.states.get(climate_b).last_reported
+    hass.states.async_set(demand_a, "unavailable")
+    await hass.async_block_till_done()
+    assert "current_valve_position" not in hass.states.get(climate_a).attributes
+    assert hass.states.get(climate_b).last_reported == previous_b
+
+
+@pytest.mark.asyncio
+async def test_latest_known_demand_and_regulation(instance, monkeypatch):
     hass = instance.hass
     _, source, register = add_source(instance, "trv_a", "0x0011223344556677")
     demand = register("sensor", "pi_heating_demand").entity_id
@@ -299,71 +321,81 @@ async def test_telemetry_and_stale_demand(instance, monkeypatch):
         hass.states.async_set(entity_id, value)
         await hass.async_block_till_done()
 
-    assert "current_valve_position" not in hass.states.get(climate).attributes
+    assert hass.states.get(climate).attributes["current_valve_position"] == 30
     await update(demand, "45")
     assert hass.states.get(climate).attributes["current_valve_position"] == 45
-    observed = entry.runtime_data._demand_changed_at
+    reported = hass.states.get(climate).last_reported
     await update(demand, "45")
     hass.states.async_set(demand, "45", {"unit_of_measurement": "%"})
     await hass.async_block_till_done()
-    assert entry.runtime_data._demand_changed_at == observed
+    assert hass.states.get(climate).last_reported == reported
     instance.connection[0](False)
-    instance.connection[0](True)
-    await update(demand, "45")
     assert "current_valve_position" not in hass.states.get(climate).attributes
+    instance.connection[0](True)
+    assert hass.states.get(climate).attributes["current_valve_position"] == 45
     await update(demand, "46")
     assert hass.states.get(climate).attributes["current_valve_position"] == 46
-    await update(window, "hold")
-    assert "current_valve_position" not in hass.states.get(climate).attributes
-    assert hass.states.get(window_diag).state == STATE_UNAVAILABLE
+    reported = hass.states.get(climate).last_reported
+    for transition in ("hold", "quarantine"):
+        await update(window, transition)
+        assert hass.states.get(climate).attributes["current_valve_position"] == 46
+        assert hass.states.get(climate).last_reported == reported
+        assert hass.states.get(window_diag).state == STATE_UNAVAILABLE
+    for suspension in ("open", "external_open"):
+        await update(window, suspension)
+        assert "current_valve_position" not in hass.states.get(climate).attributes
+        await update(window, "hold")
+        assert hass.states.get(climate).attributes["current_valve_position"] == 46
     await update(external, "on")
+    assert "current_valve_position" not in hass.states.get(climate).attributes
     assert hass.states.get(window_diag).state == "on"
     await update(status, "motor_error,low_battery")
     assert hass.states.get(valve).state == "on"
     await update(status, "low_battery")
     assert hass.states.get(valve).state == "off"
     await update(external, "off")
-    await update(window, "closed")
-    await update(adaptation, "in_progress")
-    assert "current_valve_position" not in hass.states.get(climate).attributes
-    await update(adaptation, "found")
-    for invalid in ("nan", "unavailable", "101"):
+    assert hass.states.get(climate).attributes["current_valve_position"] == 46
+    for adapting in ("in_progress", "lost_in_progress"):
+        await update(adaptation, adapting)
+        assert "current_valve_position" not in hass.states.get(climate).attributes
+        await update(adaptation, "found")
+        assert hass.states.get(climate).attributes["current_valve_position"] == 46
+    for invalid in ("nan", "inf", "unknown", "unavailable", "-1", "101"):
         await update(demand, invalid)
         assert "current_valve_position" not in hass.states.get(climate).attributes
-    await update(demand, "50")
-    await update(demand, "0")
-    assert hass.states.get(climate).attributes["current_valve_position"] == 0
-    future = dt_util.utcnow() + timedelta(hours=3)
-    assert entry.runtime_data.valve_demand() == 0
-    with monkeypatch.context() as patch:
-        patch.setattr(dt_util, "utcnow", lambda: future)
-        assert entry.runtime_data.valve_demand() is None
-    expiry = entry.runtime_data._expire
-    expiry()
-    entry.runtime_data._expire_demand(future)
-    assert "current_valve_position" not in hass.states.get(climate).attributes
-    await update(demand, "0")
-    assert "current_valve_position" not in hass.states.get(climate).attributes
-    await update(demand, "1")
-    assert hass.states.get(climate).attributes["current_valve_position"] == 1
+        await update(demand, "46")
+        assert hass.states.get(climate).attributes["current_valve_position"] == 46
+    for value in (46, 0):
+        await update(demand, str(value))
+        future = hass.states.get(demand).last_changed + timedelta(hours=3)
+        with monkeypatch.context() as patch:
+            patch.setattr(dt_util, "utcnow", lambda future=future: future)
+            assert entry.runtime_data.valve_demand() == value
+            await update(demand, str(value))
+            assert hass.states.get(climate).attributes["current_valve_position"] == value
     await update(source.entity_id, "unavailable")
     assert all(hass.states.get(item.entity_id).state == STATE_UNAVAILABLE for item in linked.values())
+    assert "current_valve_position" not in hass.states.get(climate).attributes
+    hass.states.async_set(source.entity_id, "heat", ATTRS)
+    await hass.async_block_till_done()
+    assert hass.states.get(climate).attributes["current_valve_position"] == 0
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("prerequisite", "disruption"), [
     ("source", "disable"),
     ("demand", "disable"),
+    ("demand", "remove"),
     ("internal", "remove"),
     ("external", "disable"),
     ("adaptation", "remove"),
 ])
-async def test_demand_confidence_across_registry_changes(instance, prerequisite, disruption):
+async def test_demand_across_registry_changes(instance, prerequisite, disruption):
     hass = instance.hass
     registry = er.async_get(hass)
     _, source, register = add_source(instance, "trv_a", "0x0011223344556677")
     properties = {
-        "demand": ("sensor", "pi_heating_demand", "30"),
+        "demand": ("sensor", "pi_heating_demand", "45"),
         "internal": ("sensor", "window_open_internal", "closed"),
         "external": ("switch", "switch_window_open_external", "off"),
         "adaptation": ("sensor", "adaptation_run_status", "found"),
@@ -399,7 +431,7 @@ async def test_demand_confidence_across_registry_changes(instance, prerequisite,
         registry.async_remove(item.entity_id)
     await hass.async_block_till_done()
     assert prerequisite not in entry.runtime_data.ids
-    assert published_demand() is None
+    assert published_demand() == (None if prerequisite in {"source", "demand"} else 45)
 
     if disruption == "disable":
         registry.async_update_entity(item.entity_id, disabled_by=None)
@@ -409,15 +441,7 @@ async def test_demand_confidence_across_registry_changes(instance, prerequisite,
         hass.states.async_set(item.entity_id, value)
     await hass.async_block_till_done()
     assert entry.runtime_data.ids[prerequisite] == item.entity_id
-    assert published_demand() is None
-
-    # Neither restoration nor a repeat of the last value re-establishes confidence.
-    hass.states.async_set(demand_id, "45")
-    await hass.async_block_till_done()
-    assert published_demand() is None
-    hass.states.async_set(demand_id, "46")
-    await hass.async_block_till_done()
-    assert published_demand() == 46
+    assert published_demand() == 45
 
 
 @pytest.mark.asyncio
@@ -426,7 +450,9 @@ async def test_climate_report_freshness_is_independent_of_diagnostics(instance):
     _, source, register = add_source(instance, "trv_a", "0x0011223344556677")
     window = register("sensor", "window_open_internal").entity_id
     status = register("sensor", "system_status_code").entity_id
-    entry = (await flow(hass, source, diagnostics=True))["result"]
+    demand = register("sensor", "pi_heating_demand").entity_id
+    hass.states.async_set(demand, "30")
+    entry = (await flow(hass, source, diagnostics=True, valve_position=True))["result"]
     linked = entities(hass, entry)
     climate_id = linked["climate"].entity_id
     window_id = linked["window_open"].entity_id
@@ -434,10 +460,11 @@ async def test_climate_report_freshness_is_independent_of_diagnostics(instance):
     reported = hass.states.get(climate_id).last_reported
     updated = hass.states.get(climate_id).last_updated
 
-    hass.states.async_set(window, "open")
+    hass.states.async_set(window, "hold")
+    hass.states.async_set(demand, "30")
     hass.states.async_set(status, "motor_error,unrecognized_error")
     await hass.async_block_till_done()
-    assert hass.states.get(window_id).state == "on"
+    assert hass.states.get(window_id).state == STATE_UNAVAILABLE
     assert hass.states.get(alarm_id).state == "on"
     assert hass.states.get(climate_id).last_reported == reported
     alarm_reported = hass.states.get(alarm_id).last_reported
@@ -525,3 +552,32 @@ async def test_installed_sat_diagnostic_discovery(instance):
     enhanced = entities(hass, entry)["climate"].entity_id
     signals = scope["RoomSignals"].read(hass, enhanced)
     assert (signals.window_open, signals.valve_alarm, signals.device_temperature) == (True, True, 19.4)
+
+
+@pytest.mark.asyncio
+async def test_installed_sat_valve_arbitration(instance):
+    """Exercise SAT's actual valve threshold and absent-value fallback."""
+    if not (source_file := os.environ.get("SAT_AREA_SOURCE")):
+        pytest.skip("Set SAT_AREA_SOURCE to a trusted SAT area.py")
+    tree = ast.parse(Path(source_file).read_text(encoding="utf-8"))
+    area = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Area")
+    area.body = [node for node in area.body if isinstance(node, ast.FunctionDef) and node.name in {"valve_position", "requires_heat"}]
+    scope = {"Optional": Optional, "ATTR_CURRENT_VALVE_POSITION": "current_valve_position", "float_value": number, "COLD_SETPOINT": 20}
+    # Explicit opt-in: the caller supplies trusted SAT source.
+    exec(compile(ast.Module(body=[area], type_ignores=[]), source_file, "exec"), scope)  # noqa: S102
+    hass = instance.hass
+    _, source, register = add_source(instance, "trv_a", "0x0011223344556677")
+    demand = register("sensor", "pi_heating_demand").entity_id
+    hass.states.async_set(demand, "0")
+    entry = (await flow(hass, source, valve_position=True))["result"]
+    climate = entities(hass, entry)["climate"].entity_id
+    room = scope["Area"]()
+    room._hass = hass
+    room.is_blocked = False
+    room.pid = SimpleNamespace(available=True, output=30)
+    for value, expected_position, expected_heat in (("0", 0, False), ("9.5", 9.5, False), ("10", 10, True), ("unavailable", None, True)):
+        hass.states.async_set(demand, value)
+        await hass.async_block_till_done()
+        room.climate_state = hass.states.get(climate)
+        assert room.valve_position == expected_position
+        assert room.requires_heat is expected_heat

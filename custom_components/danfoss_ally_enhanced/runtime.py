@@ -1,7 +1,6 @@
 """Shared subscriptions for one physical thermostat."""
 
 from collections.abc import Callable
-from datetime import datetime
 from typing import Any
 
 from homeassistant.components import mqtt
@@ -10,13 +9,11 @@ from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device import async_entity_id_to_device
 from homeassistant.helpers.event import (
-    async_call_later,
     async_track_state_change_event,
     async_track_state_report_event,
 )
-from homeassistant.util import dt as dt_util
 
-from .const import CONF_EXTERNAL, CONF_SOURCE, CONF_TOPIC, VALVE_MAX_AGE
+from .const import CONF_EXTERNAL, CONF_SOURCE, CONF_TOPIC
 from .protocol import CLIMATE_UID, discovery_topic, number
 
 RELATED = {
@@ -26,7 +23,6 @@ RELATED = {
     "adaptation": ("sensor", "adaptation_run_status"),
     "status": ("sensor", "system_status_code"),
 }
-DEMAND_BINDINGS = (CONF_SOURCE, "demand", "internal", "external", "adaptation")
 
 
 @callback
@@ -76,8 +72,7 @@ class Thermostat:
         self._stop: list[Callable[[], None]] = []
         self._untrack: Callable[[], None] | None = None
         self._untrack_report: Callable[[], None] | None = None
-        self._expire: Callable[[], None] | None = None
-        self._demand_changed_at: datetime | None = None
+        self._mqtt_connected = False
 
     @property
     def topic(self) -> str | None:
@@ -88,6 +83,7 @@ class Thermostat:
     async def async_start(self, discovery_prefix: str) -> None:
         """Listen to registry, source states and only this device's discovery."""
         self._bind_states()
+        self._mqtt_connected = mqtt.is_connected(self.hass)
         self._stop.append(self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._registry_changed))
         self._stop.append(mqtt.async_subscribe_connection_status(self.hass, self._connection))
         if not self.override:
@@ -109,7 +105,6 @@ class Thermostat:
         if self._untrack_report:
             self._untrack_report()
             self._untrack_report = None
-        self._reset_demand()
 
     @callback
     def listen(self, listener: Callable[[bool], None]) -> Callable[[], None]:
@@ -124,23 +119,19 @@ class Thermostat:
 
     @callback
     def _connection(self, connected: bool) -> None:
+        self._mqtt_connected = connected
         if not connected:
             # Retained discovery is replayed by Core's MQTT resubscription.
             # Do not send to a pre-disconnect name if it changed meanwhile.
             self._topics.clear()
-            self._reset_demand()
         self._notify()
 
     @callback
     def _discovery(self, message: mqtt.ReceiveMessage) -> None:
-        previous = self.topic
         if topic := discovery_topic(message.payload, self.source_unique_id):
             self._topics[message.topic] = topic
         else:
             self._topics.pop(message.topic, None)
-        if self.topic != previous:
-            self._reset_demand()
-            self._notify()
 
     @callback
     def _registry_changed(self, event: Event) -> None:
@@ -174,8 +165,6 @@ class Thermostat:
                 ids[key] = entity_id
         if ids == self.ids:
             return
-        if any(ids.get(key) != self.ids.get(key) for key in DEMAND_BINDINGS):
-            self._reset_demand()
         self.ids = ids
         if self._untrack:
             self._untrack()
@@ -210,46 +199,20 @@ class Thermostat:
 
     @callback
     def _state_changed(self, event: Event) -> None:
-        if not self.state(CONF_SOURCE) or not self._regulating():
-            self._reset_demand()
-        elif event.data["entity_id"] == self.ids.get("demand"):
-            old, new = (event.data.get(key) for key in ("old_state", "new_state"))
-            old_value = number(old.state) if old else None
-            new_value = number(new.state) if new else None
-            if new_value is None or not 0 <= new_value <= 100:
-                self._reset_demand()
-            elif old_value is not None and 0 <= old_value <= 100 and old_value != new_value:
-                self._reset_demand()
-                self._demand_changed_at = new.last_changed
-                self._expire = async_call_later(self.hass, VALVE_MAX_AGE, self._expire_demand)
         self._notify(source_report=event.data["entity_id"] == self.ids.get(CONF_SOURCE))
 
-    @callback
-    def _reset_demand(self) -> None:
-        if self._expire:
-            self._expire()
-            self._expire = None
-        self._demand_changed_at = None
-
-    @callback
-    def _expire_demand(self, _: datetime) -> None:
-        self._expire = None
-        self._demand_changed_at = None
-        self._notify()
-
     def valve_demand(self) -> float | None:
-        """Return recently changed demand during normal regulation only."""
-        if (
-            not self.state(CONF_SOURCE) or not self._demand_changed_at
-            or dt_util.utcnow() - self._demand_changed_at >= VALVE_MAX_AGE
-            or not self._regulating()
-        ):
+        """Return the latest valid demand, not an age estimate for the register."""
+        if not self._mqtt_connected or not self.state(CONF_SOURCE) or not self._regulating():
             return None
         value = number(self.text("demand"))
         return value if value is not None and 0 <= value <= 100 else None
 
     def _regulating(self) -> bool:
+        # Danfoss §3.3: quarantine and hold are not valve suspension.
+        # Missing optional telemetry is not evidence of a suspension.
         return (
-            self.text("internal") == "closed" and self.text("external") == "off"
-            and self.text("adaptation") in {"none", "found"}
+            self.text("internal") not in {"open", "external_open"}
+            and self.text("external") != "on"
+            and self.text("adaptation") not in {"in_progress", "lost_in_progress"}
         )
