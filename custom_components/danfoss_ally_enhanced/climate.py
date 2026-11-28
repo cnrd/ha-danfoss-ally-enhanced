@@ -21,6 +21,7 @@ from . import AllyConfigEntry
 from .const import (
     AUTOMATIC,
     CONF_EXTERNAL,
+    CONF_HEATING_BLOCK,
     CONF_SOURCE,
     CONF_STRATEGY,
     CONF_VALVE,
@@ -55,6 +56,7 @@ class AllyClimate(ClimateEntity):
         self._attr_unique_id = f"{self.source.ieee}_enhanced"
         self._strategy = entry.options.get(CONF_STRATEGY, AUTOMATIC)
         self._show_demand = entry.options.get(CONF_VALVE, False)
+        self._show_heating_block = entry.options.get(CONF_HEATING_BLOCK, True)
         self._service_context: Context | None = None
         self._mirror_metadata: tuple[str | None, dict[str, str | float]] = (None, {})
 
@@ -159,6 +161,8 @@ class AllyClimate(ClimateEntity):
             attributes["sensor_temperature_id"] = sensor
         if self._show_demand and (demand := self.source.valve_demand()) is not None:
             attributes["current_valve_position"] = demand
+        if self._show_heating_block and (reason := self.source.heating_block()) is not None:
+            attributes["heating_blocked_by"] = reason
         return attributes
 
     async def async_set_temperature(self, **kwargs: Any) -> None:

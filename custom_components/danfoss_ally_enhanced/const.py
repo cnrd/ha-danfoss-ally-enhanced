@@ -5,6 +5,7 @@ CONF_SOURCE = "source"
 CONF_EXTERNAL = "external_sensor"
 CONF_STRATEGY = "strategy"
 CONF_VALVE = "valve_position"
+CONF_HEATING_BLOCK = "report_heating_block"
 CONF_DIAGNOSTICS = "diagnostics"
 CONF_TOPIC = "device_topic"
 

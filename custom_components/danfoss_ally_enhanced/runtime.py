@@ -21,6 +21,7 @@ RELATED = {
     "internal": ("sensor", "window_open_internal"),
     "external": ("switch", "switch_window_open_external"),
     "adaptation": ("sensor", "adaptation_run_status"),
+    "mounted": ("binary_sensor", "mounted_mode_active"),
     "status": ("sensor", "system_status_code"),
 }
 
@@ -201,18 +202,25 @@ class Thermostat:
     def _state_changed(self, event: Event) -> None:
         self._notify(source_report=event.data["entity_id"] == self.ids.get(CONF_SOURCE))
 
+    def heating_block(self) -> str | None:
+        """Return the highest-priority confirmed native heating block."""
+        if not self._mqtt_connected or not self.state(CONF_SOURCE):
+            return None
+        if self.text("mounted") == "on":
+            return "mounted_mode"
+        if self.text("internal") in {"open", "external_open"}:
+            return "window"
+        return None
+
     def valve_demand(self) -> float | None:
         """Return the latest valid demand, not an age estimate for the register."""
-        if not self._mqtt_connected or not self.state(CONF_SOURCE) or not self._regulating():
+        if (
+            not self._mqtt_connected
+            or not self.state(CONF_SOURCE)
+            or self.heating_block() is not None
+            or self.text("external") == "on"
+            or self.text("adaptation") in {"in_progress", "lost_in_progress"}
+        ):
             return None
         value = number(self.text("demand"))
         return value if value is not None and 0 <= value <= 100 else None
-
-    def _regulating(self) -> bool:
-        # Danfoss §3.3: quarantine and hold are not valve suspension.
-        # Missing optional telemetry is not evidence of a suspension.
-        return (
-            self.text("internal") not in {"open", "external_open"}
-            and self.text("external") != "on"
-            and self.text("adaptation") not in {"in_progress", "lost_in_progress"}
-        )

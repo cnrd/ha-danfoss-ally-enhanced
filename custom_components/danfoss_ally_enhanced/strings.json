@@ -10,11 +10,13 @@
           "external_sensor": "External room temperature sensor",
           "strategy": "Setpoint command strategy",
           "valve_position": "Expose reported valve demand",
+          "report_heating_block": "Report native heating blocks",
           "diagnostics": "Enable window and valve diagnostics",
           "device_topic": "MQTT device topic override"
         },
         "data_description": {
           "valve_position": "Opt in only if your heating controller should consider reported demand.",
+          "report_heating_block": "Report confirmed window suspension and active mounting mode to heating controllers.",
           "device_topic": "Leave blank for discovery, or enter the full device topic without /set."
         }
       }
@@ -38,10 +40,12 @@
           "external_sensor": "External room temperature sensor",
           "strategy": "Setpoint command strategy",
           "valve_position": "Expose reported valve demand",
+          "report_heating_block": "Report native heating blocks",
           "diagnostics": "Enable window and valve diagnostics",
           "device_topic": "MQTT device topic override"
         },
         "data_description": {
+          "report_heating_block": "Report confirmed window suspension and active mounting mode to heating controllers.",
           "device_topic": "Leave blank for discovery, or enter the full device topic without /set."
         }
       }

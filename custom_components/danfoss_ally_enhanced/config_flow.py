@@ -19,6 +19,7 @@ from .const import (
     AUTOMATIC,
     CONF_DIAGNOSTICS,
     CONF_EXTERNAL,
+    CONF_HEATING_BLOCK,
     CONF_SOURCE,
     CONF_STRATEGY,
     CONF_TOPIC,
@@ -46,6 +47,7 @@ def schema(sources: list[str] | None = None) -> probatio.Schema:
             selector.SelectSelectorConfig(options=[AUTOMATIC, SCHEDULED, MANUAL], translation_key="strategy")
         ),
         probatio.Required(CONF_VALVE, default=False): selector.BooleanSelector(),
+        probatio.Required(CONF_HEATING_BLOCK, default=True): selector.BooleanSelector(),
         probatio.Required(CONF_DIAGNOSTICS, default=False): selector.BooleanSelector(),
         probatio.Optional(CONF_TOPIC): selector.TextSelector(),
     })
@@ -55,7 +57,11 @@ def schema(sources: list[str] | None = None) -> probatio.Schema:
 @callback
 def validate_options(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
     """Validate optional fields and store sensor UUID instead of its name."""
-    options = {key: data[key] for key in (CONF_STRATEGY, CONF_VALVE, CONF_DIAGNOSTICS) if key in data}
+    options = {
+        key: data[key]
+        for key in (CONF_STRATEGY, CONF_VALVE, CONF_HEATING_BLOCK, CONF_DIAGNOSTICS)
+        if key in data
+    }
     errors = {}
     if topic := data.get(CONF_TOPIC):
         if valid_device_topic(topic):
