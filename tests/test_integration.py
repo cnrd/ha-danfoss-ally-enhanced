@@ -25,6 +25,7 @@ from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -130,6 +131,113 @@ def advertise(instance, source, ieee, device_topic):
 def entities(hass, entry):
     return {item.domain if item.domain == "climate" else item.translation_key: item
             for item in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)}
+
+
+@pytest.mark.asyncio
+async def test_default_climate_names_and_ids(instance):
+    hass = instance.hass
+    registry = er.async_get(hass)
+    areas = ar.async_get(hass)
+    devices = dr.async_get(hass)
+    for ieee, device_name, native_id, native_name, custom, label, friendly in (
+        ("0x0011223344556677", "Alcove", "alcove_trv", "Alcove TRV", False,
+         "TRV Enhanced", "Alcove TRV Enhanced"),
+        ("0x0011223344556688", "Studio", "studio_remote", "Studio Thermostat", True,
+         "Thermostat Enhanced", "Studio Thermostat Enhanced"),
+        ("0x0011223344556699", "Loft TRV", "loft_trv", None, False,
+         "Enhanced", "Loft TRV Enhanced"),
+        ("0x00112233445566aa", "Annex", "annex_panel", None, False,
+         "Panel Enhanced", "Annex Panel Enhanced"),
+    ):
+        device, source, _ = add_source(instance, device_name, ieee)
+        devices.async_update_device(device.id, area_id=areas.async_get_or_create(f"{device_name} Area").id)
+        hass.states.async_remove(source.entity_id)
+        source = registry.async_update_entity(
+            source.entity_id, new_entity_id=f"climate.{native_id}",
+            **({"name": native_name} if custom else {"original_name": native_name}),
+        )
+        if native_id == "studio_remote":
+            hass.states.async_set(source.entity_id, STATE_UNAVAILABLE)
+        elif native_id == "annex_panel":
+            hass.states.async_set(source.entity_id, "heat", {**ATTRS, "friendly_name": "Annex Panel"})
+        entry = (await flow(hass, source))["result"]
+        item = entities(hass, entry)["climate"]
+        assert item.entity_id == f"climate.{native_id}_enhanced"
+        assert item.suggested_object_id == f"{native_id}_enhanced"
+        assert item.original_name == friendly
+        assert item.entity_name == label
+        assert json.loads(item.display_json_repr)["en"] == label
+        assert item.name is None
+        assert item.unique_id == f"{ieee}_enhanced"
+        assert item.device_id == device.id
+        assert devices.async_get(device.id).config_entry_id == instance.mqtt_entry.entry_id
+        state = hass.states.get(item.entity_id)
+        assert state.state == ("heat" if native_id == "annex_panel" else STATE_UNAVAILABLE)
+        assert state.attributes["friendly_name"] == friendly
+    instance.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_climate_name_fallback_and_collision(instance):
+    hass = instance.hass
+    registry = er.async_get(hass)
+    device, source, _ = add_source(instance, "anonymous", "0x0011223344556677")
+    dr.async_get(hass).async_update_device(device.id, name=None)
+    hass.states.async_remove(source.entity_id)
+    source = registry.async_update_entity(source.entity_id, new_entity_id="climate.spare_trv_enhanced")
+    entry = (await flow(hass, source))["result"]
+    item = entities(hass, entry)["climate"]
+    assert item.suggested_object_id == "spare_trv_enhanced"
+    assert item.entity_id == "climate.spare_trv_enhanced_2"
+    assert registry.async_get(source.entity_id) == source
+    assert item.original_name == "Spare Trv Enhanced"
+    assert hass.states.get(item.entity_id).attributes["friendly_name"] == item.original_name
+    instance.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_climate_upgrade_reload_and_reimport_naming(instance):
+    hass = instance.hass
+    registry = er.async_get(hass)
+    ieee = "0x0011223344556677"
+    device, source, _ = add_source(instance, "Attic", ieee)
+    source = registry.async_update_entity(source.entity_id, original_name="Attic Radiator")
+    unique_id = f"{ieee}_enhanced"
+    legacy = registry.async_get_or_create(
+        "climate", DOMAIN, unique_id, suggested_object_id="old_area_attic_enhanced",
+        original_name="Enhanced", has_entity_name=True, device_id=device.id,
+    )
+    entry = (await flow(hass, source))["result"]
+    item = entities(hass, entry)["climate"]
+    assert (item.entity_id, item.id) == (legacy.entity_id, legacy.id)
+    assert item.original_name == "Attic Radiator Enhanced"
+    registry.async_update_entity(item.entity_id, name="My radiator")
+    source = registry.async_update_entity(source.entity_id, new_entity_id="climate.attic_radiator")
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.config_entries.async_get_entry(entry.entry_id) is entry
+    item = entities(hass, entry)["climate"]
+    assert (item.entity_id, item.id, item.device_id) == (legacy.entity_id, legacy.id, device.id)
+    assert item.name == item.entity_name == "My radiator"
+    assert hass.states.get(item.entity_id).attributes["friendly_name"] == "Attic My radiator"
+    registry.async_update_entity(item.entity_id, name=None)
+    await hass.config_entries.async_remove(entry.entry_id)
+    assert registry.async_get(item.entity_id) is None
+
+    reimported = (await flow(hass, source))["result"]
+    item = entities(hass, reimported)["climate"]
+    # Core restores deleted IDs for the same unique ID, but updates defaults.
+    assert item.entity_id == legacy.entity_id
+    assert item.unique_id == unique_id and item.device_id == device.id
+    assert item.suggested_object_id == "attic_radiator_enhanced"
+    assert item.original_name == "Attic Radiator Enhanced"
+    new_id = registry.async_regenerate_entity_id(item)
+    assert new_id == "climate.attic_radiator_enhanced"
+    registry.async_update_entity(item.entity_id, new_entity_id=new_id)
+    await hass.async_block_till_done()
+    assert hass.states.get(new_id).attributes["friendly_name"] == "Attic Radiator Enhanced"
+    instance.publish.assert_not_awaited()
 
 
 @pytest.mark.asyncio

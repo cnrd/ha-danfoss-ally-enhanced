@@ -61,7 +61,7 @@
     }
   },
   "entity": {
-    "climate": {"enhanced": {"name": "Enhanced"}},
+    "climate": {"enhanced": {"name": "{source_name} Enhanced"}},
     "binary_sensor": {
       "window_open": {"name": "Native window open"},
       "valve_alarm": {"name": "Valve alarm"}

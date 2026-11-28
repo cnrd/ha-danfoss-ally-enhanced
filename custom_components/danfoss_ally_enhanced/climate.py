@@ -11,9 +11,11 @@ from homeassistant.components.climate import (
     HVACAction,
     HVACMode,
 )
-from homeassistant.const import UnitOfTemperature
-from homeassistant.core import Context, HomeAssistant, callback
+from homeassistant.const import ATTR_FRIENDLY_NAME, UnitOfTemperature
+from homeassistant.core import Context, HomeAssistant, callback, split_entity_id
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import translation
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util.unit_conversion import TemperatureConverter
 
@@ -40,20 +42,38 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: AllyConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add exactly one enhanced climate per configured device."""
-    async_add_entities([AllyClimate(entry)])
+    source = er.async_get(hass).async_get(entry.data[CONF_SOURCE])
+    assert source is not None
+    domain, object_id = split_entity_id(source.entity_id)
+    state = hass.states.get(source.entity_id)
+    source_name = (
+        source.name
+        or (state and state.attributes.get(ATTR_FRIENDLY_NAME))
+        or er.async_get_legacy_friendly_name(hass, source)
+        or object_id.removesuffix("_enhanced").replace("_", " ").title()
+    )
+    object_id = f"{object_id.removesuffix('_enhanced')}_enhanced"
+    names = await translation.async_get_translations(hass, hass.config.language, "entity", {DOMAIN})
+    template = names.get(f"component.{DOMAIN}.entity.climate.enhanced.name", "{source_name} Enhanced")
+    async_add_entities([AllyClimate(entry, template.format(source_name=source_name), f"{domain}.{object_id}")])
 
 
 class AllyClimate(ClimateEntity):
     """A non-optimistic, non-polling adapter for the underlying climate."""
 
     _attr_should_poll = False
-    _attr_has_entity_name = True
-    _attr_translation_key = "enhanced"
+    # This is a full source-derived name. Let Core separate an existing device
+    # prefix rather than treating the whole name as a device-relative label.
+    _attr_has_entity_name = False
 
-    def __init__(self, entry: AllyConfigEntry) -> None:
+    def __init__(self, entry: AllyConfigEntry, name: str, suggested_entity_id: str) -> None:
         self.source: Thermostat = entry.runtime_data
         self.device_entry = self.source.device
         self._attr_unique_id = f"{self.source.ieee}_enhanced"
+        self._attr_name = name
+        # The platform treats this as a suggestion, bypassing area/device
+        # prefixes while still deferring to registered IDs and collision checks.
+        self.entity_id = suggested_entity_id
         self._strategy = entry.options.get(CONF_STRATEGY, AUTOMATIC)
         self._show_demand = entry.options.get(CONF_VALVE, False)
         self._show_heating_block = entry.options.get(CONF_HEATING_BLOCK, True)
