@@ -337,11 +337,13 @@ async def test_latest_known_demand_and_regulation(instance, monkeypatch):
     await update(demand, "46")
     assert hass.states.get(climate).attributes["current_valve_position"] == 46
     reported = hass.states.get(climate).last_reported
-    for transition in ("hold", "quarantine"):
+    window_reported = hass.states.get(window_diag).last_reported
+    for transition in ("hold", "quarantine", "closed"):
         await update(window, transition)
         assert hass.states.get(climate).attributes["current_valve_position"] == 46
         assert hass.states.get(climate).last_reported == reported
-        assert hass.states.get(window_diag).state == STATE_UNAVAILABLE
+        assert hass.states.get(window_diag).state == "off"
+        assert hass.states.get(window_diag).last_reported == window_reported
     for suspension in ("open", "external_open"):
         await update(window, suspension)
         assert hass.states.get(climate).attributes["current_valve_position"] == 46
@@ -380,6 +382,53 @@ async def test_latest_known_demand_and_regulation(instance, monkeypatch):
     hass.states.async_set(source.entity_id, "heat", ATTRS)
     await hass.async_block_till_done()
     assert hass.states.get(climate).attributes["current_valve_position"] == 0
+    assert hass.states.get(window_diag).state == "off"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("internal", "off", "indeterminate", "block"), [
+    ("quarantine", "off", STATE_UNAVAILABLE, None),
+    ("closed", "off", STATE_UNAVAILABLE, None),
+    ("hold", "off", STATE_UNAVAILABLE, None),
+    ("open", "on", "on", "window"),
+    ("external_open", "on", "on", "window"),
+    ("unknown", STATE_UNAVAILABLE, STATE_UNAVAILABLE, None),
+    ("unavailable", STATE_UNAVAILABLE, STATE_UNAVAILABLE, None),
+    ("invalid", STATE_UNAVAILABLE, STATE_UNAVAILABLE, None),
+    (None, STATE_UNAVAILABLE, STATE_UNAVAILABLE, None),
+])
+async def test_native_window_diagnostic_matrix(instance, internal, off, indeterminate, block):
+    hass = instance.hass
+    _, source, register = add_source(instance, "trv_a", "0x0011223344556677")
+    window = register("sensor", "window_open_internal").entity_id
+    external = register("switch", "switch_window_open_external").entity_id
+    demand = register("sensor", "pi_heating_demand").entity_id
+    if internal is not None:
+        hass.states.async_set(window, internal)
+    hass.states.async_set(demand, "42")
+    entry = (await flow(hass, source, diagnostics=True, valve_position=True))["result"]
+    linked = entities(hass, entry)
+    climate = linked["climate"].entity_id
+    diagnostic = linked["window_open"].entity_id
+    reported = hass.states.get(climate).last_reported
+
+    for value, expected in (
+        ("off", off), ("on", "on"), ("unknown", indeterminate),
+        ("unavailable", indeterminate), ("invalid", indeterminate), (None, indeterminate),
+    ):
+        if value is None:
+            hass.states.async_remove(external)
+        else:
+            hass.states.async_set(external, value)
+        await hass.async_block_till_done()
+        assert hass.states.get(diagnostic).state == expected, value
+        state = hass.states.get(climate)
+        assert state.attributes["current_valve_position"] == 42
+        if block is None:
+            assert "heating_blocked_by" not in state.attributes
+        else:
+            assert state.attributes["heating_blocked_by"] == block
+        assert state.last_reported == reported
 
 
 @pytest.mark.asyncio
@@ -693,8 +742,11 @@ async def test_installed_sat_diagnostic_discovery(instance):
     exec(compile(ast.Module(body=nodes, type_ignores=[]), source_file, "exec"), scope)  # noqa: S102
     hass = instance.hass
     _, source, register = add_source(instance, "trv_a", "0x0011223344556677")
+    window = register("sensor", "window_open_internal").entity_id
+    external = register("switch", "switch_window_open_external").entity_id
+    hass.states.async_set(window, "open")
+    hass.states.async_set(external, "off")
     for domain, prop, value, device_class in (
-        ("sensor", "window_open_internal", "open", None),
         ("sensor", "system_status_code", "encoder_jammed", None),
         ("sensor", "local_temperature", "19.4", "temperature"),
     ):
@@ -704,6 +756,14 @@ async def test_installed_sat_diagnostic_discovery(instance):
     enhanced = entities(hass, entry)["climate"].entity_id
     signals = scope["RoomSignals"].read(hass, enhanced)
     assert (signals.window_open, signals.valve_alarm, signals.device_temperature) == (True, True, 19.4)
+    for closed in ("quarantine", "hold"):
+        hass.states.async_set(window, closed)
+        await hass.async_block_till_done()
+        assert not scope["RoomSignals"].read(hass, enhanced).window_open
+    hass.states.async_set(external, "on")
+    await hass.async_block_till_done()
+    assert scope["RoomSignals"].read(hass, enhanced).window_open
+    assert "heating_blocked_by" not in hass.states.get(enhanced).attributes
 
 
 @pytest.mark.asyncio

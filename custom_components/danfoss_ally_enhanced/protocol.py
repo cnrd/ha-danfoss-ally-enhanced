@@ -99,10 +99,10 @@ def discovery_topic(payload: str, unique_id: str) -> str | None:
 
 
 def window_open(internal: str | None, external: str | None) -> bool | None:
-    """Return confirmed open/closed or unknown during detection transitions."""
+    """Return native window status, or None when it cannot be determined."""
     if external == "on" or internal in ("open", "external_open"):
         return True
-    if internal == "closed" and external == "off":
+    if internal in ("quarantine", "closed", "hold") and external == "off":
         return False
     return None
 

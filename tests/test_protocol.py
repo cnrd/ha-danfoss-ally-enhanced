@@ -59,13 +59,22 @@ def test_discovery():
     assert not valid_device_topic("custom/trv/set")
 
 
-@pytest.mark.parametrize(("internal", "external", "expected"), [
-    ("closed", "off", False), ("closed", "on", True), ("open", "off", True),
-    ("external_open", None, True), ("hold", "off", None), ("quarantine", "off", None),
-    ("closed", None, None), (None, "off", None), (None, "on", True),
+@pytest.mark.parametrize(("internal", "off", "on", "indeterminate"), [
+    ("quarantine", False, True, None),
+    ("closed", False, True, None),
+    ("hold", False, True, None),
+    ("open", True, True, True),
+    ("external_open", True, True, True),
+    ("unknown", None, True, None),
+    ("unavailable", None, True, None),
+    ("invalid", None, True, None),
+    (None, None, True, None),
 ])
-def test_windows(internal, external, expected):
-    assert window_open(internal, external) is expected
+def test_windows(internal, off, on, indeterminate):
+    assert window_open(internal, "off") is off
+    assert window_open(internal, "on") is on
+    for external in (None, "unknown", "unavailable", "invalid"):
+        assert window_open(internal, external) is indeterminate
 
 
 @pytest.mark.parametrize(("payload", "expected"), [
