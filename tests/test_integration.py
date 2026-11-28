@@ -344,11 +344,11 @@ async def test_latest_known_demand_and_regulation(instance, monkeypatch):
         assert hass.states.get(window_diag).state == STATE_UNAVAILABLE
     for suspension in ("open", "external_open"):
         await update(window, suspension)
-        assert "current_valve_position" not in hass.states.get(climate).attributes
+        assert hass.states.get(climate).attributes["current_valve_position"] == 46
         await update(window, "hold")
         assert hass.states.get(climate).attributes["current_valve_position"] == 46
     await update(external, "on")
-    assert "current_valve_position" not in hass.states.get(climate).attributes
+    assert hass.states.get(climate).attributes["current_valve_position"] == 46
     assert hass.states.get(window_diag).state == "on"
     await update(status, "motor_error,low_battery")
     assert hass.states.get(valve).state == "on"
@@ -482,50 +482,74 @@ async def test_native_heating_block_transitions(instance):
         await update(window, state)
         assert_signals(None, 42)
     await update(external, "on")
-    assert_signals(None, None)
+    assert_signals(None, 42)
     await update(window, "external_open")
-    assert_signals("window", None)
+    assert_signals("window", 42)
     await update(external, "off")
     await update(window, "open")
-    assert_signals("window", None)
+    assert_signals("window", 42)
     reported = hass.states.get(climate).last_reported
     await update(window, "open", {"friendly_name": "Renamed"})
     assert hass.states.get(climate).last_reported == reported
 
     await update(mounted, "on")
-    assert_signals("mounted_mode", None)
+    assert_signals("mounted_mode", 42)
     await update(mounted, "unavailable")
-    assert_signals("window", None)
+    assert_signals("window", 42)
     await update(mounted, "on")
     await update(window, "unavailable")
-    assert_signals("mounted_mode", None)
+    assert_signals("mounted_mode", 42)
     await update(window, "open")
 
     registry.async_update_entity(mounted.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
     await hass.async_block_till_done()
-    assert_signals("window", None)
+    assert_signals("window", 42)
     registry.async_update_entity(mounted.entity_id, disabled_by=None)
     await update(mounted, "on")
-    assert_signals("mounted_mode", None)
+    assert_signals("mounted_mode", 42)
     registry.async_remove(mounted.entity_id)
     await hass.async_block_till_done()
-    assert_signals("window", None)
+    assert_signals("window", 42)
     mounted = register("binary_sensor", "mounted_mode_active")
     await update(mounted, "on")
+    assert_signals("mounted_mode", 42)
+
+    reported = hass.states.get(climate).last_reported
+    await update(demand, "80")
+    assert_signals("mounted_mode", 80)
+    assert hass.states.get(climate).last_reported > reported
+    reported = hass.states.get(climate).last_reported
+    await update(demand, "80")
+    assert hass.states.get(climate).last_reported == reported
+    await update(demand, "0")
+    assert_signals("mounted_mode", 0)
+    for invalid in ("nan", "unavailable"):
+        await update(demand, invalid)
+        assert_signals("mounted_mode", None)
+    hass.states.async_remove(demand.entity_id)
+    await hass.async_block_till_done()
     assert_signals("mounted_mode", None)
+    await update(demand, "42")
+    for adapting in ("in_progress", "lost_in_progress"):
+        await update(adaptation, adapting)
+        assert_signals("mounted_mode", None)
+    await update(adaptation, "found")
+    assert_signals("mounted_mode", 42)
 
     for connection in instance.connection:
         connection(False)
     assert_signals(None, None)
     for connection in instance.connection:
         connection(True)
-    assert_signals("mounted_mode", None)
+    assert_signals("mounted_mode", 42)
     await update(source, "unavailable")
     assert_signals(None, None)
     await update(source, "heat", ATTRS)
-    assert_signals("mounted_mode", None)
+    assert_signals("mounted_mode", 42)
+    reported = hass.states.get(climate).last_reported
     await update(mounted, "off")
-    assert_signals("window", None)
+    assert_signals("window", 42)
+    assert hass.states.get(climate).last_reported > reported
     await update(window, "closed")
     assert_signals(None, 42)
     await update(mounted, "invalid")
@@ -566,7 +590,7 @@ async def test_heating_block_option_and_existing_entries(instance):
     assert entry.options["report_heating_block"] is False
     attrs = hass.states.get(climate).attributes
     assert "heating_blocked_by" not in attrs
-    assert "current_valve_position" not in attrs
+    assert attrs["current_valve_position"] == 55
     hass.states.async_set(mounted.entity_id, "off")
     await hass.async_block_till_done()
     assert hass.states.get(climate).attributes["current_valve_position"] == 55
@@ -717,21 +741,39 @@ async def test_installed_sat_valve_arbitration(instance):
 
     window = register("sensor", "window_open_internal")
     mounted = register("binary_sensor", "mounted_mode_active")
+    external = register("switch", "switch_window_open_external")
     hass.states.async_set(demand, "80")
+    await hass.async_block_till_done()
+    room.climate_state = hass.states.get(climate)
+    assert room.valve_position == 80 and room.requires_heat and room.is_calling
     for item, active, inactive, reason in ((window, "open", "closed", "window"), (mounted, "on", "off", "mounted_mode")):
         hass.states.async_set(item.entity_id, active)
         await hass.async_block_till_done()
         room.climate_state = hass.states.get(climate)
         assert room.climate_state.attributes["heating_blocked_by"] == reason
+        assert room.valve_position == 80
         assert room.reports_block(room.climate_state) and room.is_blocked
         assert not room.is_calling and not room.requires_heat
-
-        # SAT must honor the block even if a climate also advertises high demand.
-        room.climate_state = SimpleNamespace(attributes={**room.climate_state.attributes, "current_valve_position": 80})
-        assert room.valve_position == 80
-        assert not room.requires_heat
 
         hass.states.async_set(item.entity_id, inactive)
         await hass.async_block_till_done()
         room.climate_state = hass.states.get(climate)
         assert not room.is_blocked and room.is_calling and room.requires_heat
+        assert room.valve_position == 80
+
+    hass.states.async_set(external.entity_id, "on")
+    for value, expected in (("80", True), ("9.5", False)):
+        hass.states.async_set(demand, value)
+        await hass.async_block_till_done()
+        room.climate_state = hass.states.get(climate)
+        assert room.valve_position == float(value)
+        assert not room.is_blocked
+        assert room.requires_heat is expected
+
+    hass.states.async_set(demand, "80")
+    hass.states.async_set(window.entity_id, "external_open")
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "report_heating_block": False})
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    room.climate_state = hass.states.get(climate)
+    assert not room.is_blocked and room.is_calling and room.requires_heat
+    assert room.valve_position == 80

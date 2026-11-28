@@ -213,12 +213,10 @@ class Thermostat:
         return None
 
     def valve_demand(self) -> float | None:
-        """Return the latest valid demand, not an age estimate for the register."""
+        """Return the latest valid native PI heating demand."""
         if (
             not self._mqtt_connected
             or not self.state(CONF_SOURCE)
-            or self.heating_block() is not None
-            or self.text("external") == "on"
             or self.text("adaptation") in {"in_progress", "lost_in_progress"}
         ):
             return None
