@@ -19,13 +19,21 @@ To remove the adapter, delete its config entry from **Integrations**. Do not del
 
 To add another or replacement TRV, pair it in Zigbee2MQTT first, then run **Add integration** again and select its original climate. Each physical TRV has its own config entry; adding one does not reload or change existing adapter entries. A replacement does not inherit the removed TRV's entry or controller assignments.
 
-### Enhanced climate names and IDs
+### Entity names and IDs
 
-Starting with v0.1.8, the default climate name comes from the original climate (for example, **Guest Room Radiator Enhanced**). New entity IDs are suggested from the registered source ID: `climate.guest_room_radiator` suggests `climate.guest_room_radiator_enhanced`, without adding an area or device prefix. Home Assistant handles collisions, for example by adding `_2`. Naming also works when the source climate has no live state. Diagnostic names and IDs are unchanged.
+The default climate name comes from the original climate (for example, **Guest Room Radiator Enhanced**). Starting with v0.1.9, all three suggested IDs derive from the registered source climate ID, without using area names, device names, or display language. For `climate.guest_room_radiator`, the suggestions are:
+
+| Entity | Suggested ID |
+| --- | --- |
+| Enhanced climate | `climate.guest_room_radiator_enhanced` |
+| Native window open | `binary_sensor.guest_room_radiator_native_window_open` |
+| Valve alarm | `binary_sensor.guest_room_radiator_valve_alarm` |
+
+The diagnostic display names remain device-relative and translated. Home Assistant handles collisions, for example by adding `_2`. Naming works even when the source climate has no live state.
 
 Home Assistant shows the device separately in entity selectors. If the source name is identical to the device name, the picker can still show **Enhanced** as the primary label, with the device and area on the second line. The full friendly name includes the device only once.
 
-Existing IDs and custom names are retained, including when the native climate is renamed. You can manually rename the enhanced entity in Home Assistant. Removing and reimporting applies the new naming defaults, but Home Assistant can restore the old ID and custom name for the same unique ID; reimport alone is not a reliable way to reset the ID. If you change or remove an entity ID, update any integrations, dashboards, scripts, and automations that referenced it.
+Existing IDs and custom names are retained, including when the native climate is renamed. You can regenerate an entity ID in Home Assistant or rename it manually. When regenerating, Home Assistant gives a custom entity name priority over the integration's suggestion. Removing and reimporting can restore the previous ID and custom name for the same unique ID. If you change or remove an entity ID, review references in integrations, dashboards, scripts, and automations.
 
 ## Setpoint routing
 

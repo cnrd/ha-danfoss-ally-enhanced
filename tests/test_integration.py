@@ -21,7 +21,7 @@ from homeassistant.components.config.config_entries import (
     _async_matching_config_entries_json_fragments,
 )
 from homeassistant.components.sensor import SensorDeviceClass
-from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
+from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, EntityCategory
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -149,7 +149,8 @@ async def test_default_climate_names_and_ids(instance):
         ("0x00112233445566aa", "Annex", "annex_panel", None, False,
          "Panel Enhanced", "Annex Panel Enhanced"),
     ):
-        device, source, _ = add_source(instance, device_name, ieee)
+        device, source, register = add_source(instance, device_name, ieee)
+        register("sensor", "system_status_code")
         devices.async_update_device(device.id, area_id=areas.async_get_or_create(f"{device_name} Area").id)
         hass.states.async_remove(source.entity_id)
         source = registry.async_update_entity(
@@ -160,8 +161,9 @@ async def test_default_climate_names_and_ids(instance):
             hass.states.async_set(source.entity_id, STATE_UNAVAILABLE)
         elif native_id == "annex_panel":
             hass.states.async_set(source.entity_id, "heat", {**ATTRS, "friendly_name": "Annex Panel"})
-        entry = (await flow(hass, source))["result"]
-        item = entities(hass, entry)["climate"]
+        entry = (await flow(hass, source, diagnostics=True))["result"]
+        linked = entities(hass, entry)
+        item = linked["climate"]
         assert item.entity_id == f"climate.{native_id}_enhanced"
         assert item.suggested_object_id == f"{native_id}_enhanced"
         assert item.original_name == friendly
@@ -174,6 +176,19 @@ async def test_default_climate_names_and_ids(instance):
         state = hass.states.get(item.entity_id)
         assert state.state == ("heat" if native_id == "annex_panel" else STATE_UNAVAILABLE)
         assert state.attributes["friendly_name"] == friendly
+        for key, suffix, name, device_class in (
+            ("window_open", "native_window_open", "Native window open", BinarySensorDeviceClass.WINDOW),
+            ("valve_alarm", "valve_alarm", "Valve alarm", BinarySensorDeviceClass.PROBLEM),
+        ):
+            diagnostic = linked[key]
+            assert diagnostic.suggested_object_id == f"{native_id}_{suffix}"
+            assert diagnostic.entity_id == f"binary_sensor.{native_id}_{suffix}"
+            assert diagnostic.entity_name == diagnostic.original_name == name
+            assert diagnostic.unique_id == f"{ieee}_{key}_enhanced"
+            assert diagnostic.device_id == device.id
+            assert diagnostic.entity_category == EntityCategory.DIAGNOSTIC
+            assert diagnostic.original_device_class == device_class
+            assert hass.states.get(diagnostic.entity_id).attributes["friendly_name"] == f"{device_name} {name}"
     instance.publish.assert_not_awaited()
 
 
@@ -185,13 +200,21 @@ async def test_climate_name_fallback_and_collision(instance):
     dr.async_get(hass).async_update_device(device.id, name=None)
     hass.states.async_remove(source.entity_id)
     source = registry.async_update_entity(source.entity_id, new_entity_id="climate.spare_trv_enhanced")
-    entry = (await flow(hass, source))["result"]
-    item = entities(hass, entry)["climate"]
+    occupied = registry.async_get_or_create(
+        "binary_sensor", "mqtt", "unrelated", suggested_object_id="spare_trv_enhanced_native_window_open",
+        config_entry=instance.mqtt_entry,
+    )
+    entry = (await flow(hass, source, diagnostics=True))["result"]
+    linked = entities(hass, entry)
+    item = linked["climate"]
     assert item.suggested_object_id == "spare_trv_enhanced"
     assert item.entity_id == "climate.spare_trv_enhanced_2"
     assert registry.async_get(source.entity_id) == source
     assert item.original_name == "Spare Trv Enhanced"
     assert hass.states.get(item.entity_id).attributes["friendly_name"] == item.original_name
+    assert linked["window_open"].suggested_object_id == "spare_trv_enhanced_native_window_open"
+    assert linked["window_open"].entity_id == "binary_sensor.spare_trv_enhanced_native_window_open_2"
+    assert registry.async_get(occupied.entity_id) == occupied
     instance.publish.assert_not_awaited()
 
 
@@ -237,6 +260,69 @@ async def test_climate_upgrade_reload_and_reimport_naming(instance):
     registry.async_update_entity(item.entity_id, new_entity_id=new_id)
     await hass.async_block_till_done()
     assert hass.states.get(new_id).attributes["friendly_name"] == "Attic Radiator Enhanced"
+    instance.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_upgrade_reload_and_reimport_ids(instance):
+    hass = instance.hass
+    registry = er.async_get(hass)
+    ieee = "0x0011223344556677"
+    device, source, register = add_source(instance, "Attic", ieee)
+    register("sensor", "system_status_code")
+    legacy = {
+        key: registry.async_get_or_create(
+            "binary_sensor", DOMAIN, f"{ieee}_{key}_enhanced", suggested_object_id=f"old_area_attic_{key}",
+            device_id=device.id, has_entity_name=True,
+        )
+        for key in ("window_open", "valve_alarm")
+    }
+    window = legacy["window_open"]
+    registry.async_update_entity(window.entity_id, name="My window indicator")
+    entry = (await flow(hass, source, diagnostics=True))["result"]
+    for key, old in legacy.items():
+        assert entities(hass, entry)[key].entity_id == old.entity_id
+
+    source = registry.async_update_entity(source.entity_id, new_entity_id="climate.attic_panel")
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.config_entries.async_get_entry(entry.entry_id) is entry
+    linked = entities(hass, entry)
+    assert linked["window_open"].name == "My window indicator"
+    assert hass.states.get(window.entity_id).attributes["friendly_name"] == "Attic My window indicator"
+    for key, old in legacy.items():
+        assert (linked[key].entity_id, linked[key].id) == (old.entity_id, old.id)
+
+    await hass.config_entries.async_remove(entry.entry_id)
+    assert all(registry.async_get(item.entity_id) is None for item in legacy.values())
+    reimported = (await flow(hass, source, diagnostics=True))["result"]
+    linked = entities(hass, reimported)
+    assert linked["window_open"].name == "My window indicator"
+    for key, suffix in (("window_open", "native_window_open"), ("valve_alarm", "valve_alarm")):
+        item = linked[key]
+        old = legacy[key]
+        assert (item.entity_id, item.id, item.unique_id, item.device_id) == (
+            old.entity_id, old.id, old.unique_id, device.id,
+        )
+        assert item.suggested_object_id == f"attic_panel_{suffix}"
+        if item.name is not None:
+            # Core prioritizes a custom name over the integration's suggestion.
+            assert registry.async_regenerate_entity_id(item) != f"binary_sensor.attic_panel_{suffix}"
+            item = registry.async_update_entity(item.entity_id, name=None)
+        assert registry.async_regenerate_entity_id(item) == f"binary_sensor.attic_panel_{suffix}"
+    instance.publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_equivalent_native_diagnostics_prevent_duplicates(instance):
+    hass = instance.hass
+    _, source, register = add_source(instance, "Studio", "0x0011223344556677")
+    register("sensor", "system_status_code")
+    register("binary_sensor", "contact", device_class=BinarySensorDeviceClass.WINDOW)
+    register("binary_sensor", "valve_alarm")
+    entry = (await flow(hass, source, diagnostics=True))["result"]
+    assert set(entities(hass, entry)) == {"climate"}
     instance.publish.assert_not_awaited()
 
 
@@ -861,9 +947,22 @@ async def test_installed_sat_diagnostic_discovery(instance):
         item = register(domain, prop, device_class=device_class)
         hass.states.async_set(item.entity_id, value)
     entry = (await flow(hass, source, diagnostics=True))["result"]
-    enhanced = entities(hass, entry)["climate"].entity_id
+    linked = entities(hass, entry)
+    enhanced = linked["climate"].entity_id
     signals = scope["RoomSignals"].read(hass, enhanced)
     assert (signals.window_open, signals.valve_alarm, signals.device_temperature) == (True, True, 19.4)
+    registry = er.async_get(hass)
+    for key, suffix in (("window_open", "native_window_open"), ("valve_alarm", "valve_alarm")):
+        item = linked[key]
+        old = registry.async_update_entity(item.entity_id, new_entity_id=f"binary_sensor.legacy_{key}")
+        await hass.async_block_till_done()
+        regenerated = registry.async_regenerate_entity_id(old)
+        assert regenerated == f"binary_sensor.trv_a_climate_{suffix}"
+        registry.async_update_entity(old.entity_id, new_entity_id=regenerated)
+        await hass.async_block_till_done()
+        assert hass.states.get(old.entity_id) is None
+        assert hass.states.get(regenerated).state == "on"
+    assert scope["RoomSignals"].read(hass, enhanced) == signals
     for closed in ("quarantine", "hold"):
         hass.states.async_set(window, closed)
         await hass.async_block_till_done()
@@ -872,6 +971,7 @@ async def test_installed_sat_diagnostic_discovery(instance):
     await hass.async_block_till_done()
     assert scope["RoomSignals"].read(hass, enhanced).window_open
     assert "heating_blocked_by" not in hass.states.get(enhanced).attributes
+    instance.publish.assert_not_awaited()
 
 
 @pytest.mark.asyncio
