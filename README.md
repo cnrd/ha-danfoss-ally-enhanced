@@ -2,6 +2,8 @@
 
 A Home Assistant adapter for existing Danfoss Ally thermostats paired with Zigbee2MQTT. Add one **Enhanced** climate per physical thermostat. The original climate stays in place and supplies the authoritative state. The adapter links its entities to the existing MQTT device without taking ownership. SAT is optional; it is not a dependency.
 
+This is an independent integration, not affiliated with Danfoss. Its [radiator icon](custom_components/danfoss_ally_enhanced/brand/README.md) is original CC0 artwork, not the Danfoss logo.
+
 ## Install and configure
 
 Requires Home Assistant **2026.11.3** or newer and a working Home Assistant MQTT integration with Zigbee2MQTT-discovered Danfoss Ally 014G2461/014G2463 climate entities.
