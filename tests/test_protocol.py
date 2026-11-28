@@ -1,0 +1,70 @@
+"""Offline tests for the Danfoss and Zigbee2MQTT contracts."""
+
+import json
+
+import pytest
+from homeassistant.core import Context
+
+from custom_components.danfoss_ally_enhanced.const import (
+    MANUAL_COMMAND,
+    SCHEDULED_COMMAND,
+)
+from custom_components.danfoss_ally_enhanced.protocol import (
+    discovery_topic,
+    number,
+    setpoint_key,
+    valid_device_topic,
+    valve_alarm,
+    window_open,
+)
+
+UID = "0x0011223344556677_climate_zigbee2mqtt"
+
+
+@pytest.mark.parametrize(("strategy", "user", "parent", "key"), [
+    ("automatic", None, None, SCHEDULED_COMMAND),
+    ("automatic", "user", None, MANUAL_COMMAND),
+    ("automatic", "user", "parent", SCHEDULED_COMMAND),
+    ("automatic", None, "parent", SCHEDULED_COMMAND),
+    ("scheduled", "user", None, SCHEDULED_COMMAND),
+    ("manual", None, None, MANUAL_COMMAND),
+])
+def test_routing(strategy, user, parent, key):
+    assert setpoint_key(strategy, Context(user_id=user, parent_id=parent)) == key
+    assert setpoint_key("automatic", None) == SCHEDULED_COMMAND
+
+
+def test_discovery():
+    device = "custom/zigbee/Room 1/TRV"
+    payload = {"uniq_id": UID, "temp_cmd_t": f"{device}/set/{MANUAL_COMMAND}", "temp_stat_t": device}
+    assert discovery_topic(json.dumps(payload), UID) == device
+    assert discovery_topic(json.dumps(payload), "other") is None
+    assert discovery_topic("", UID) is None
+    assert discovery_topic(json.dumps({**payload, "temp_stat_t": "different"}), UID) is None
+    component = {"p": "climate", "unique_id": UID, "temperature_command_topic": "~/set", "temperature_state_topic": "~"}
+    assert discovery_topic(json.dumps({"~": device, "cmps": {"climate": component}}), UID) == device
+    assert not valid_device_topic("custom/+/trv")
+    assert not valid_device_topic("custom/trv/set")
+
+
+@pytest.mark.parametrize(("internal", "external", "expected"), [
+    ("closed", "off", False), ("closed", "on", True), ("open", "off", True),
+    ("external_open", None, True), ("hold", "off", None), ("quarantine", "off", None),
+    ("closed", None, None), (None, "off", None), (None, "on", True),
+])
+def test_windows(internal, external, expected):
+    assert window_open(internal, external) is expected
+
+
+@pytest.mark.parametrize(("payload", "expected"), [
+    ("motor_error,low_battery", True), ("encoder_jammed", True), ("ok", False),
+    ("invalid_clock_information,low_battery", False), ("lost", None),
+    ("lost_in_progress", None), ("unknown", None), (None, None),
+])
+def test_actuator_faults(payload, expected):
+    assert valve_alarm(payload) is expected
+
+
+@pytest.mark.parametrize("value", ["unknown", "unavailable", "nan", "inf", None, True, {}])
+def test_invalid_telemetry(value):
+    assert number(value) is None

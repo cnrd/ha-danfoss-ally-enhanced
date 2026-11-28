@@ -1,0 +1,200 @@
+"""Mirror a Zigbee2MQTT climate and route its native setpoint commands."""
+
+import json
+import math
+from typing import Any
+
+from homeassistant.components import mqtt
+from homeassistant.components.climate import (
+    ClimateEntity,
+    ClimateEntityFeature,
+    HVACAction,
+    HVACMode,
+)
+from homeassistant.const import UnitOfTemperature
+from homeassistant.core import Context, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util.unit_conversion import TemperatureConverter
+
+from . import AllyConfigEntry
+from .const import (
+    AUTOMATIC,
+    CONF_EXTERNAL,
+    CONF_SOURCE,
+    CONF_STRATEGY,
+    CONF_VALVE,
+    DOMAIN,
+)
+from .protocol import number, setpoint_key
+from .runtime import Thermostat
+
+FEATURES = (
+    ClimateEntityFeature.TARGET_TEMPERATURE | ClimateEntityFeature.PRESET_MODE
+    | ClimateEntityFeature.TURN_ON | ClimateEntityFeature.TURN_OFF
+)
+
+
+async def async_setup_entry(
+    hass: HomeAssistant, entry: AllyConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Add exactly one enhanced climate per configured device."""
+    async_add_entities([AllyClimate(entry)])
+
+
+class AllyClimate(ClimateEntity):
+    """A non-optimistic, non-polling adapter for the underlying climate."""
+
+    _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "enhanced"
+
+    def __init__(self, entry: AllyConfigEntry) -> None:
+        self.source: Thermostat = entry.runtime_data
+        self.device_entry = self.source.device
+        self._attr_unique_id = f"{self.source.ieee}_enhanced"
+        self._strategy = entry.options.get(CONF_STRATEGY, AUTOMATIC)
+        self._show_demand = entry.options.get(CONF_VALVE, False)
+        self._service_context: Context | None = None
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe through the shared runtime."""
+        await super().async_added_to_hass()
+        self.async_on_remove(self.source.listen(self.async_write_ha_state))
+
+    @callback
+    def async_set_context(self, context: Context) -> None:
+        """Capture Core's service context for consumption at command entry."""
+        super().async_set_context(context)
+        self._service_context = context
+
+    @callback
+    def _take_context(self) -> Context | None:
+        context, self._service_context = self._service_context, None
+        return context
+
+    @property
+    def available(self) -> bool:
+        return self.source.state(CONF_SOURCE) is not None
+
+    def _attr(self, key: str) -> Any:
+        return state.attributes.get(key) if (state := self.source.state(CONF_SOURCE)) else None
+
+    @property
+    def native_temperature_unit(self) -> str:
+        return self._attr("temperature_unit") or self.hass.config.units.temperature_unit
+
+    @property
+    def native_current_temperature(self) -> float | None:
+        return number(self._attr("current_temperature"))
+
+    @property
+    def native_target_temperature(self) -> float | None:
+        return number(self._attr("temperature"))
+
+    @property
+    def min_temp(self) -> float:
+        value = number(self._attr("min_temp"))
+        return self._from_celsius(5) if value is None else value
+
+    @property
+    def max_temp(self) -> float:
+        value = number(self._attr("max_temp"))
+        return self._from_celsius(35) if value is None else value
+
+    def _from_celsius(self, value: float) -> float:
+        return TemperatureConverter.convert(value, UnitOfTemperature.CELSIUS, self.native_temperature_unit)
+
+    @property
+    def target_temperature_step(self) -> float | None:
+        return number(self._attr("target_temp_step"))
+
+    @property
+    def hvac_mode(self) -> HVACMode | None:
+        try:
+            return HVACMode(self.source.text(CONF_SOURCE))
+        except ValueError:
+            return None
+
+    @property
+    def hvac_modes(self) -> list[HVACMode]:
+        return [HVACMode(mode) for mode in self._attr("hvac_modes") or () if mode in HVACMode]
+
+    @property
+    def hvac_action(self) -> HVACAction | None:
+        try:
+            return HVACAction(self._attr("hvac_action"))
+        except ValueError:
+            return None
+
+    @property
+    def preset_mode(self) -> str | None:
+        return self._attr("preset_mode")
+
+    @property
+    def preset_modes(self) -> list[str] | None:
+        modes = self._attr("preset_modes")
+        return list(modes) if modes is not None else None
+
+    @property
+    def supported_features(self) -> ClimateEntityFeature:
+        return ClimateEntityFeature(self._attr("supported_features") or 0) & FEATURES
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str | float]:
+        attributes: dict[str, str | float] = {}
+        if sensor := self.source.ids.get(CONF_EXTERNAL):
+            attributes["sensor_temperature_id"] = sensor
+        if self._show_demand and (demand := self.source.valve_demand()) is not None:
+            attributes["current_valve_position"] = demand
+        return attributes
+
+    async def async_set_temperature(self, **kwargs: Any) -> None:
+        """Publish one native command and wait for a separate state report."""
+        context = self._take_context()
+        key = setpoint_key(self._strategy, context)
+        value = number(kwargs.get("temperature"))
+        if value is None or not self.min_temp <= value <= self.max_temp:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="invalid_temperature")
+        if not self.available:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="source_unavailable")
+        celsius = TemperatureConverter.convert(value, self.native_temperature_unit, UnitOfTemperature.CELSIUS)
+        # Native protocol is in 0.5°C increments. Match nearest-step rounding
+        # without sending a rounded value outside the source's configured limits.
+        step = math.floor(celsius * 2 + 0.5) / 2
+        if not 5 <= step <= 35 or not self.min_temp - 1e-6 <= self._from_celsius(step) <= self.max_temp + 1e-6:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="invalid_temperature")
+        mode = kwargs.get("hvac_mode")
+        if mode is not None and mode not in self.hvac_modes:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="unsupported_mode")
+        self._command_topic()
+        if mode is not None and mode != self.hvac_mode:
+            await self._forward("set_hvac_mode", context, hvac_mode=mode)
+        topic = self._command_topic()
+        # Don't deduplicate equal setpoints: a repeat can deliberately request
+        # a manual reaction even when the confirmed target is unchanged.
+        await mqtt.async_publish(self.hass, f"{topic}/set", json.dumps({key: step}), qos=0, retain=False)
+
+    def _command_topic(self) -> str:
+        if not mqtt.is_connected(self.hass):
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="mqtt_disconnected")
+        if not (topic := self.source.topic):
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="missing_topic")
+        return topic
+
+    async def _forward(self, service: str, context: Context | None, **data: Any) -> None:
+        if not self.available or not (entity_id := self.source.ids.get(CONF_SOURCE)):
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="source_unavailable")
+        await self.hass.services.async_call("climate", service, {"entity_id": entity_id, **data}, blocking=True, context=context)
+
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        await self._forward("set_hvac_mode", self._take_context(), hvac_mode=hvac_mode)
+
+    async def async_set_preset_mode(self, preset_mode: str) -> None:
+        await self._forward("set_preset_mode", self._take_context(), preset_mode=preset_mode)
+
+    async def async_turn_on(self) -> None:
+        await self._forward("turn_on", self._take_context())
+
+    async def async_turn_off(self) -> None:
+        await self._forward("turn_off", self._take_context())

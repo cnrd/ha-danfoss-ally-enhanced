@@ -1,0 +1,127 @@
+"""Native UI configuration for individual Danfoss Ally thermostats."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import probatio
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlowWithReload,
+)
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import selector
+
+from .const import (
+    AUTOMATIC,
+    CONF_DIAGNOSTICS,
+    CONF_EXTERNAL,
+    CONF_SOURCE,
+    CONF_STRATEGY,
+    CONF_TOPIC,
+    CONF_VALVE,
+    DOMAIN,
+    MANUAL,
+    SCHEDULED,
+)
+from .protocol import valid_device_topic
+from .runtime import ally_source
+
+
+def schema(sources: list[str] | None = None) -> probatio.Schema:
+    """Build the common configuration form."""
+    fields: dict[Any, Any] = {}
+    if sources is not None:
+        fields[probatio.Required(CONF_SOURCE)] = selector.EntitySelector(
+            selector.EntitySelectorConfig(include_entities=sources, domain="climate")
+        )
+    fields.update({
+        probatio.Optional(CONF_EXTERNAL): selector.EntitySelector(
+            selector.EntitySelectorConfig(filter=[selector.EntityFilterSelectorConfig(domain="sensor", device_class="temperature")])
+        ),
+        probatio.Required(CONF_STRATEGY, default=AUTOMATIC): selector.SelectSelector(
+            selector.SelectSelectorConfig(options=[AUTOMATIC, SCHEDULED, MANUAL], translation_key="strategy")
+        ),
+        probatio.Required(CONF_VALVE, default=False): selector.BooleanSelector(),
+        probatio.Required(CONF_DIAGNOSTICS, default=False): selector.BooleanSelector(),
+        probatio.Optional(CONF_TOPIC): selector.TextSelector(),
+    })
+    return probatio.Schema(fields)
+
+
+@callback
+def validate_options(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+    """Validate optional fields and store sensor UUID instead of its name."""
+    options = {key: data[key] for key in (CONF_STRATEGY, CONF_VALVE, CONF_DIAGNOSTICS) if key in data}
+    errors = {}
+    if topic := data.get(CONF_TOPIC):
+        if valid_device_topic(topic):
+            options[CONF_TOPIC] = topic
+        else:
+            errors[CONF_TOPIC] = "invalid_topic"
+    if entity_id := data.get(CONF_EXTERNAL):
+        registry = er.async_get(hass)
+        resolved = er.async_resolve_entity_id(registry, entity_id)
+        item = registry.async_get(resolved) if resolved else None
+        state = hass.states.get(resolved) if resolved else None
+        device_class = (
+            (item.device_class or item.original_device_class) if item else None
+        ) or (state.attributes.get("device_class") if state else None)
+        if not item or item.disabled or item.domain != "sensor" or device_class != "temperature":
+            errors[CONF_EXTERNAL] = "invalid_sensor"
+        else:
+            options[CONF_EXTERNAL] = item.id
+    return options, errors
+
+
+class AllyConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Configure exactly one adapter per physical Ally."""
+
+    VERSION = 1
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Choose a physical thermostat and initial options."""
+        errors = {}
+        if user_input is not None:
+            options, errors = validate_options(self.hass, user_input)
+            if source := ally_source(self.hass, user_input[CONF_SOURCE]):
+                assert source.device_id
+                await self.async_set_unique_id(source.device_id)
+                self._abort_if_unique_id_configured()
+                if not errors:
+                    state = self.hass.states.get(source.entity_id)
+                    title = source.name or (state.name if state else source.original_name) or source.entity_id
+                    return self.async_create_entry(title=title, data={CONF_SOURCE: source.id}, options=options)
+            else:
+                errors[CONF_SOURCE] = "invalid_source"
+        sources = [item.entity_id for item in er.async_get(self.hass).entities.values() if item.domain == "climate" and ally_source(self.hass, item.entity_id)]
+        if not sources:
+            return self.async_abort(reason="no_sources")
+        return self.async_show_form(step_id="user", data_schema=self.add_suggested_values_to_schema(schema(sources), user_input), errors=errors)
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> AllyOptionsFlow:
+        """Return the options flow for this entry."""
+        return AllyOptionsFlow()
+
+
+class AllyOptionsFlow(OptionsFlowWithReload):
+    """Reload only the adapter when its options change."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Edit routing and optional telemetry."""
+        errors = {}
+        if user_input is not None:
+            options, errors = validate_options(self.hass, user_input)
+            if not errors:
+                return self.async_create_entry(data=options)
+        suggested = dict(self.config_entry.options) if user_input is None else user_input.copy()
+        if (uuid := suggested.pop(CONF_EXTERNAL, None)) and (
+            entity_id := er.async_resolve_entity_id(er.async_get(self.hass), uuid)
+        ):
+            suggested[CONF_EXTERNAL] = entity_id
+        return self.async_show_form(step_id="init", data_schema=self.add_suggested_values_to_schema(schema(), suggested), errors=errors)

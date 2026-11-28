@@ -1,0 +1,73 @@
+{
+  "title": "Danfoss Ally Enhanced",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Choose a Danfoss Ally thermostat",
+        "description": "Create one enhanced climate attached to the existing Zigbee2MQTT device.",
+        "data": {
+          "source": "Original climate entity",
+          "external_sensor": "External room temperature sensor",
+          "strategy": "Setpoint command strategy",
+          "valve_position": "Expose reported valve demand",
+          "diagnostics": "Enable window and valve diagnostics",
+          "device_topic": "MQTT device topic override"
+        },
+        "data_description": {
+          "valve_position": "Opt in only if your heating controller should consider reported demand.",
+          "device_topic": "Leave blank for discovery, or enter the full device topic without /set."
+        }
+      }
+    },
+    "error": {
+      "invalid_source": "Select a registered Danfoss Ally climate from Zigbee2MQTT.",
+      "invalid_sensor": "Select a registered, enabled temperature sensor.",
+      "invalid_topic": "Enter a valid MQTT device topic without wildcards or the /set suffix."
+    },
+    "abort": {
+      "already_configured": "This physical thermostat is already configured.",
+      "already_in_progress": "This physical thermostat is already being configured.",
+      "no_sources": "No supported Zigbee2MQTT Danfoss Ally climates were found."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Adapter options",
+        "data": {
+          "external_sensor": "External room temperature sensor",
+          "strategy": "Setpoint command strategy",
+          "valve_position": "Expose reported valve demand",
+          "diagnostics": "Enable window and valve diagnostics",
+          "device_topic": "MQTT device topic override"
+        },
+        "data_description": {
+          "device_topic": "Leave blank for discovery, or enter the full device topic without /set."
+        }
+      }
+    },
+    "error": {
+      "invalid_sensor": "Select a registered, enabled temperature sensor.",
+      "invalid_topic": "Enter a valid MQTT device topic without wildcards or the /set suffix."
+    }
+  },
+  "selector": {
+    "strategy": {
+      "options": {"automatic": "Automatic", "scheduled": "Always scheduled", "manual": "Always manual"}
+    }
+  },
+  "entity": {
+    "climate": {"enhanced": {"name": "Enhanced"}},
+    "binary_sensor": {
+      "window_open": {"name": "Native window open"},
+      "valve_alarm": {"name": "Valve alarm"}
+    }
+  },
+  "exceptions": {
+    "invalid_temperature": {"message": "The temperature is not a valid setpoint for this Danfoss Ally."},
+    "unsupported_mode": {"message": "The original thermostat does not support that HVAC mode."},
+    "source_unavailable": {"message": "The original thermostat is unavailable."},
+    "mqtt_disconnected": {"message": "Home Assistant is not connected to MQTT."},
+    "missing_topic": {"message": "The Zigbee2MQTT device topic could not be determined. Check discovery or add a topic override."}
+  }
+}

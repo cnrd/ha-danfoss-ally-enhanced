@@ -1,0 +1,4 @@
+homeassistant==2026.11.3
+paho-mqtt==2.1.0
+pytest>=8.4,<10
+pytest-asyncio>=1,<2
