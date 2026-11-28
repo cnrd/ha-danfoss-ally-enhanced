@@ -7,11 +7,13 @@ A Home Assistant adapter for existing Danfoss Ally thermostats paired with Zigbe
 Requires Home Assistant **2026.11.3** or newer and a working Home Assistant MQTT integration with Zigbee2MQTT-discovered Danfoss Ally 014G2461/014G2463 climate entities.
 
 1. Install it as a HACS custom repository (category **Integration**), or copy `custom_components/danfoss_ally_enhanced` to your Home Assistant `custom_components` directory. Restart Home Assistant to load the new integration.
-2. In **Settings → Devices & services → Add integration**, choose **Danfoss Ally Enhanced** and select the original climate entity.
-3. Start with one thermostat and leave valve demand and additional diagnostics disabled for the first test. Verify both climates have the same readings and appear on the same physical device. Options can be changed without restarting Home Assistant.
+2. In **Settings → Devices & services → Integrations**, select **Add integration**, choose **Danfoss Ally Enhanced**, and select the original Zigbee2MQTT climate entity. Starting with v0.1.3, it is listed as a device integration, not under **Helpers**.
+3. Start with one thermostat and leave valve demand and additional diagnostics disabled for the first test. Verify both climates have the same readings and appear on the same physical device. Use the integration entry to change options without restarting Home Assistant.
 4. If discovery cannot resolve the topic, enter the full **device** topic (for example `my/zigbee/Living Room/Radiator`), not a `/set` topic. Overrides must be updated manually after a Zigbee2MQTT rename. For automatic discovery the adapter watches the per-device climate and device discovery topics for the registered climate's exact MQTT unique ID, including updates and deletions. It does not guess from Home Assistant entity IDs or friendly names. Unrecognized layouts, missing discovery, or conflicting advertised topics require an override.
 
-To remove the adapter, delete its config entry. Do not delete the physical MQTT device. If a controller has already been pointed at the enhanced entity, reselect the original climate there before removing the adapter.
+**Upgrading from v0.1.2 or earlier:** Update the installed files and restart Home Assistant. Do not delete or re-add the integration. Existing entries, options, entity IDs, and device associations are retained. The **Integrations** listing changes, but no new virtual device is created and MQTT still owns the original device.
+
+To remove the adapter, delete its config entry from **Integrations**. Do not delete the physical MQTT device. If a controller has already been pointed at the enhanced entity, reselect the original climate there before removing the adapter.
 
 To add another or replacement TRV, pair it in Zigbee2MQTT first, then run **Add integration** again and select its original climate. Each physical TRV has its own config entry; adding one does not reload or change existing adapter entries. A replacement does not inherit the removed TRV's entry or controller assignments.
 

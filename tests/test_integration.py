@@ -16,6 +16,9 @@ import pytest_asyncio
 from homeassistant import auth, bootstrap, config_entries, loader
 from homeassistant.components import mqtt
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+from homeassistant.components.config.config_entries import (
+    _async_matching_config_entries_json_fragments,
+)
 from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
 from homeassistant.core import Context, HomeAssistant
@@ -198,6 +201,38 @@ async def test_mirroring_discovery_association_and_lifecycle(instance):
     assert registry.async_get(entity_id) is None
     assert registry.async_get(renamed.entity_id).device_id == device.id
     assert dr.async_get(hass).async_get(device.id) is not None
+
+
+@pytest.mark.asyncio
+async def test_helper_entry_survives_device_reclassification(instance, monkeypatch):
+    hass = instance.hass
+    device, source, register = add_source(instance, "trv_a", "0x0011223344556677")
+    register("sensor", "system_status_code")
+    integration = await loader.async_get_integration(hass, DOMAIN)
+    integration_types = ["device", "hub", "service", "hardware"]
+
+    with monkeypatch.context() as legacy:
+        legacy.setitem(integration.manifest, "integration_type", "helper")
+        legacy.setitem(integration.manifest, "version", "0.1.2")
+        entry = (await flow(hass, source, diagnostics=True, valve_position=True))["result"]
+        assert await _async_matching_config_entries_json_fragments(hass, ["helper"], DOMAIN)
+        assert not await _async_matching_config_entries_json_fragments(hass, integration_types, DOMAIN)
+        before = entry.as_dict()
+        linked = entities(hass, entry)
+
+    # A Core restart reloads this cached manifest property.
+    integration.__dict__.pop("integration_type", None)
+    assert integration.integration_type == "device"
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.LOADED
+    assert hass.config_entries.async_get_entry(entry.entry_id).as_dict() == before
+    assert entities(hass, entry) == linked
+    assert {item.device_id for item in linked.values()} == {device.id}
+    assert dr.async_get(hass).async_get(device.id).config_entry_id == instance.mqtt_entry.entry_id
+    assert dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id) == []
+    assert not await _async_matching_config_entries_json_fragments(hass, ["helper"], DOMAIN)
+    assert await _async_matching_config_entries_json_fragments(hass, integration_types, DOMAIN) == [entry.as_json_fragment]
 
 
 @pytest.mark.asyncio
