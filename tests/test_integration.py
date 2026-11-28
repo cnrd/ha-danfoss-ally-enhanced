@@ -316,6 +316,76 @@ async def test_telemetry_and_stale_demand(instance, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("prerequisite", "disruption"), [
+    ("source", "disable"),
+    ("demand", "disable"),
+    ("internal", "remove"),
+    ("external", "disable"),
+    ("adaptation", "remove"),
+])
+async def test_demand_confidence_across_registry_changes(instance, prerequisite, disruption):
+    hass = instance.hass
+    registry = er.async_get(hass)
+    _, source, register = add_source(instance, "trv_a", "0x0011223344556677")
+    properties = {
+        "demand": ("sensor", "pi_heating_demand", "30"),
+        "internal": ("sensor", "window_open_internal", "closed"),
+        "external": ("switch", "switch_window_open_external", "off"),
+        "adaptation": ("sensor", "adaptation_run_status", "found"),
+    }
+    related = {"source": source}
+    for key, (domain, prop, value) in properties.items():
+        related[key] = register(domain, prop)
+        hass.states.async_set(related[key].entity_id, value)
+    status = register("sensor", "system_status_code")
+    room_sensor = register("sensor", "room_temperature", device_class="temperature")
+    entry = (await flow(hass, source, valve_position=True, external_sensor=room_sensor.entity_id))["result"]
+    climate = entities(hass, entry)["climate"].entity_id
+    demand_id = related["demand"].entity_id
+
+    def published_demand():
+        return hass.states.get(climate).attributes.get("current_valve_position")
+
+    hass.states.async_set(demand_id, "45")
+    await hass.async_block_till_done()
+    assert published_demand() == 45
+
+    registry.async_update_entity(room_sensor.entity_id, new_entity_id="sensor.renamed_room")
+    registry.async_update_entity(status.entity_id, new_entity_id="sensor.renamed_status")
+    await hass.async_block_till_done()
+    assert hass.states.get(climate).attributes["sensor_temperature_id"] == "sensor.renamed_room"
+    assert entry.runtime_data.ids["status"] == "sensor.renamed_status"
+    assert published_demand() == 45
+
+    item = related[prerequisite]
+    if disruption == "disable":
+        registry.async_update_entity(item.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    else:
+        registry.async_remove(item.entity_id)
+    await hass.async_block_till_done()
+    assert prerequisite not in entry.runtime_data.ids
+    assert published_demand() is None
+
+    if disruption == "disable":
+        registry.async_update_entity(item.entity_id, disabled_by=None)
+    else:
+        domain, prop, value = properties[prerequisite]
+        item = register(domain, prop)
+        hass.states.async_set(item.entity_id, value)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.ids[prerequisite] == item.entity_id
+    assert published_demand() is None
+
+    # Neither restoration nor a repeat of the last value re-establishes confidence.
+    hass.states.async_set(demand_id, "45")
+    await hass.async_block_till_done()
+    assert published_demand() is None
+    hass.states.async_set(demand_id, "46")
+    await hass.async_block_till_done()
+    assert published_demand() == 46
+
+
+@pytest.mark.asyncio
 async def test_climate_report_freshness_is_independent_of_diagnostics(instance):
     hass = instance.hass
     _, source, register = add_source(instance, "trv_a", "0x0011223344556677")

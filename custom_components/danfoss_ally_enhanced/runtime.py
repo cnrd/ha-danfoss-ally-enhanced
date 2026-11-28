@@ -26,6 +26,7 @@ RELATED = {
     "adaptation": ("sensor", "adaptation_run_status"),
     "status": ("sensor", "system_status_code"),
 }
+DEMAND_BINDINGS = (CONF_SOURCE, "demand", "internal", "external", "adaptation")
 
 
 @callback
@@ -173,7 +174,7 @@ class Thermostat:
                 ids[key] = entity_id
         if ids == self.ids:
             return
-        if ids.get("demand") != self.ids.get("demand") or ids.get(CONF_SOURCE) != self.ids.get(CONF_SOURCE):
+        if any(ids.get(key) != self.ids.get(key) for key in DEMAND_BINDINGS):
             self._reset_demand()
         self.ids = ids
         if self._untrack:
