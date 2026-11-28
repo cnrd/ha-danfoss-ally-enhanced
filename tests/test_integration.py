@@ -40,12 +40,14 @@ ATTRS = {
 
 
 @pytest_asyncio.fixture
-async def instance(tmp_path, monkeypatch):
+async def instance(tmp_path, monkeypatch, unused_tcp_port):
     (tmp_path / "custom_components").symlink_to(Path(__file__).resolve().parents[1] / "custom_components")
     hass = HomeAssistant(str(tmp_path))
     hass.config.skip_pip = True
     loader.async_setup(hass)
-    hass.config_entries = config_entries.ConfigEntries(hass, {})
+    hass.config_entries = config_entries.ConfigEntries(
+        hass, {"http": {"server_host": "127.0.0.1", "server_port": unused_tcp_port}}
+    )
     assert await bootstrap.async_load_base_functionality(hass)
     hass.auth = await auth.auth_manager_from_config(hass, [], [])
 
@@ -131,6 +133,7 @@ async def test_mirroring_discovery_association_and_lifecycle(instance):
     hass = instance.hass
     ieee = "0x0011223344556677"
     device, source, register = add_source(instance, "trv_a", ieee)
+    register("sensor", "system_status_code")
     sensor = register("sensor", "room_temperature", device_class="temperature")
     hass.states.async_set(sensor.entity_id, "21", {"device_class": "temperature"})
     result = await flow(hass, source, diagnostics=True, external_sensor=sensor.entity_id)
@@ -201,9 +204,17 @@ async def test_mirroring_discovery_association_and_lifecycle(instance):
 async def test_concurrent_contexts_and_independent_thermostats(instance):
     hass = instance.hass
     _, source, _ = add_source(instance, "trv_a", "0x0011223344556677")
-    _, other, _ = add_source(instance, "trv_b", "0x0011223344556688")
     first = (await flow(hass, source, device_topic="base/A"))["result"]
+    original_runtime = first.runtime_data
+    original_entity = entities(hass, first)["climate"]
+    original_state = hass.states.get(original_entity.entity_id)
+    original_report = original_state.last_reported
+
+    _, other, _ = add_source(instance, "trv_b", "0x0011223344556688")
     second = (await flow(hass, other, device_topic="base/B"))["result"]
+    assert first.runtime_data is original_runtime
+    assert entities(hass, first)["climate"] == original_entity
+    assert hass.states.get(original_entity.entity_id).last_reported == original_report
     entity_a = entities(hass, first)["climate"].entity_id
     entity_b = entities(hass, second)["climate"].entity_id
     started, finish = asyncio.Event(), asyncio.Event()
@@ -256,6 +267,17 @@ async def test_telemetry_and_stale_demand(instance, monkeypatch):
     assert "current_valve_position" not in hass.states.get(climate).attributes
     await update(demand, "45")
     assert hass.states.get(climate).attributes["current_valve_position"] == 45
+    observed = entry.runtime_data._demand_changed_at
+    await update(demand, "45")
+    hass.states.async_set(demand, "45", {"unit_of_measurement": "%"})
+    await hass.async_block_till_done()
+    assert entry.runtime_data._demand_changed_at == observed
+    instance.connection[0](False)
+    instance.connection[0](True)
+    await update(demand, "45")
+    assert "current_valve_position" not in hass.states.get(climate).attributes
+    await update(demand, "46")
+    assert hass.states.get(climate).attributes["current_valve_position"] == 46
     await update(window, "hold")
     assert "current_valve_position" not in hass.states.get(climate).attributes
     assert hass.states.get(window_diag).state == STATE_UNAVAILABLE
@@ -281,8 +303,89 @@ async def test_telemetry_and_stale_demand(instance, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(dt_util, "utcnow", lambda: future)
         assert entry.runtime_data.valve_demand() is None
+    expiry = entry.runtime_data._expire
+    expiry()
+    entry.runtime_data._expire_demand(future)
+    assert "current_valve_position" not in hass.states.get(climate).attributes
+    await update(demand, "0")
+    assert "current_valve_position" not in hass.states.get(climate).attributes
+    await update(demand, "1")
+    assert hass.states.get(climate).attributes["current_valve_position"] == 1
     await update(source.entity_id, "unavailable")
     assert all(hass.states.get(item.entity_id).state == STATE_UNAVAILABLE for item in linked.values())
+
+
+@pytest.mark.asyncio
+async def test_climate_report_freshness_is_independent_of_diagnostics(instance):
+    hass = instance.hass
+    _, source, register = add_source(instance, "trv_a", "0x0011223344556677")
+    window = register("sensor", "window_open_internal").entity_id
+    status = register("sensor", "system_status_code").entity_id
+    entry = (await flow(hass, source, diagnostics=True))["result"]
+    linked = entities(hass, entry)
+    climate_id = linked["climate"].entity_id
+    window_id = linked["window_open"].entity_id
+    alarm_id = linked["valve_alarm"].entity_id
+    reported = hass.states.get(climate_id).last_reported
+    updated = hass.states.get(climate_id).last_updated
+
+    hass.states.async_set(window, "open")
+    hass.states.async_set(status, "motor_error,unrecognized_error")
+    await hass.async_block_till_done()
+    assert hass.states.get(window_id).state == "on"
+    assert hass.states.get(alarm_id).state == "on"
+    assert hass.states.get(climate_id).last_reported == reported
+    alarm_reported = hass.states.get(alarm_id).last_reported
+    hass.states.async_set(source.entity_id, "heat", ATTRS)
+    await hass.async_block_till_done()
+    assert hass.states.get(climate_id).last_reported > reported
+    assert hass.states.get(climate_id).last_updated == updated
+    assert hass.states.get(alarm_id).last_reported == alarm_reported
+
+    hass.states.async_set(status, "low_battery,future_code")
+    await hass.async_block_till_done()
+    assert hass.states.get(alarm_id).state == STATE_UNAVAILABLE
+    hass.states.async_set(status, "low_battery,invalid_clock_information")
+    await hass.async_block_till_done()
+    assert hass.states.get(alarm_id).state == "off"
+
+    hass.states.async_set(source.entity_id, "heat", {**ATTRS, "current_temperature": 20.1})
+    await hass.async_block_till_done()
+    assert hass.states.get(climate_id).last_updated > updated
+    assert hass.states.get(climate_id).attributes["current_temperature"] == 20.1
+
+
+@pytest.mark.asyncio
+async def test_optional_alarm_and_forwarding(instance):
+    hass = instance.hass
+    _, source, _ = add_source(instance, "trv_a", "0x0011223344556677")
+    hass.states.async_set(source.entity_id, "heat", {
+        **ATTRS, "min_temp": 10, "max_temp": 25, "supported_features": 17,
+        "hvac_modes": ["heat", "off"], "preset_modes": ["away"], "preset_mode": "away",
+    })
+    entry = (await flow(hass, source, diagnostics=True, device_topic="base/A"))["result"]
+    linked = entities(hass, entry)
+    assert set(linked) == {"climate", "window_open"}
+    entity_id = linked["climate"].entity_id
+    with pytest.raises(ServiceValidationError):
+        await hass.services.async_call("climate", "set_temperature", {"entity_id": entity_id, "temperature": 9.5}, blocking=True)
+    instance.publish.assert_not_awaited()
+
+    forwarded = AsyncMock()
+    service_registry = type(hass.services)
+    original = service_registry.async_call
+
+    async def redirect(registry, domain, called, data, **kwargs):
+        if data["entity_id"] == source.entity_id:
+            await forwarded(domain, called, data, **kwargs)
+        else:
+            await original(registry, domain, called, data, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(service_registry, "async_call", redirect)
+        for service, arguments in (("set_hvac_mode", {"hvac_mode": "off"}), ("set_preset_mode", {"preset_mode": "away"})):
+            await hass.services.async_call("climate", service, {"entity_id": entity_id, **arguments}, blocking=True)
+            assert forwarded.await_args.args == ("climate", service, {"entity_id": source.entity_id, **arguments})
 
 
 @pytest.mark.asyncio

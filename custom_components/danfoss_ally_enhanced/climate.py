@@ -56,11 +56,23 @@ class AllyClimate(ClimateEntity):
         self._strategy = entry.options.get(CONF_STRATEGY, AUTOMATIC)
         self._show_demand = entry.options.get(CONF_VALVE, False)
         self._service_context: Context | None = None
+        self._mirror_metadata: tuple[str | None, dict[str, str | float]] = (None, {})
 
     async def async_added_to_hass(self) -> None:
         """Subscribe through the shared runtime."""
         await super().async_added_to_hass()
-        self.async_on_remove(self.source.listen(self.async_write_ha_state))
+        self._mirror_metadata = self._metadata()
+        self.async_on_remove(self.source.listen(self._source_updated))
+
+    def _metadata(self) -> tuple[str | None, dict[str, str | float]]:
+        return self.source.ids.get(CONF_SOURCE), self.extra_state_attributes
+
+    @callback
+    def _source_updated(self, source_report: bool) -> None:
+        metadata = self._metadata()
+        if source_report or metadata != self._mirror_metadata:
+            self._mirror_metadata = metadata
+            self.async_write_ha_state()
 
     @callback
     def async_set_context(self, context: Context) -> None:

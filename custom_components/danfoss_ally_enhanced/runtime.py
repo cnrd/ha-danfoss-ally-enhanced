@@ -9,7 +9,11 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, Platform
 from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device import async_entity_id_to_device
-from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_state_report_event,
+)
 from homeassistant.util import dt as dt_util
 
 from .const import CONF_EXTERNAL, CONF_SOURCE, CONF_TOPIC, VALVE_MAX_AGE
@@ -67,9 +71,10 @@ class Thermostat:
         self.loaded_platforms: list[Platform] = []
         self.ids: dict[str, str] = {}
         self._topics: dict[str, str] = {}
-        self._listeners: list[Callable[[], None]] = []
+        self._listeners: list[Callable[[bool], None]] = []
         self._stop: list[Callable[[], None]] = []
         self._untrack: Callable[[], None] | None = None
+        self._untrack_report: Callable[[], None] | None = None
         self._expire: Callable[[], None] | None = None
         self._demand_changed_at: datetime | None = None
 
@@ -100,18 +105,21 @@ class Thermostat:
         if self._untrack:
             self._untrack()
             self._untrack = None
+        if self._untrack_report:
+            self._untrack_report()
+            self._untrack_report = None
         self._reset_demand()
 
     @callback
-    def listen(self, listener: Callable[[], None]) -> Callable[[], None]:
+    def listen(self, listener: Callable[[bool], None]) -> Callable[[], None]:
         """Attach an entity state writer."""
         self._listeners.append(listener)
         return lambda: self._listeners.remove(listener)
 
     @callback
-    def _notify(self) -> None:
+    def _notify(self, source_report: bool = False) -> None:
         for listener in self._listeners:
-            listener()
+            listener(source_report)
 
     @callback
     def _connection(self, connected: bool) -> None:
@@ -173,6 +181,18 @@ class Thermostat:
             self._untrack = None
         if tracked := {entity_id for key, entity_id in ids.items() if key != CONF_EXTERNAL}:
             self._untrack = async_track_state_change_event(self.hass, tracked, self._state_changed)
+        if self._untrack_report:
+            self._untrack_report()
+            self._untrack_report = None
+        if source_id := ids.get(CONF_SOURCE):
+            self._untrack_report = async_track_state_report_event(
+                self.hass, source_id, self._source_reported
+            )
+
+    @callback
+    def _source_reported(self, event: Event) -> None:
+        # Core emits this for an identical write, not for a changed state.
+        self._notify(source_report=True)
 
     def state(self, key: str) -> State | None:
         """Read an available source or related entity."""
@@ -201,7 +221,7 @@ class Thermostat:
                 self._reset_demand()
                 self._demand_changed_at = new.last_changed
                 self._expire = async_call_later(self.hass, VALVE_MAX_AGE, self._expire_demand)
-        self._notify()
+        self._notify(source_report=event.data["entity_id"] == self.ids.get(CONF_SOURCE))
 
     @callback
     def _reset_demand(self) -> None:
