@@ -12,22 +12,19 @@
           "strategy": "Setpoint command strategy",
           "valve_position": "Expose reported valve demand",
           "report_heating_block": "Report native heating blocks",
-          "diagnostics": "Enable window and valve diagnostics",
-          "device_topic": "MQTT device topic override"
+          "diagnostics": "Enable window and valve diagnostics"
         },
         "data_description": {
           "forward_external_temperature": "Disable any existing external-temperature forwarding automation for this thermostat before enabling this option.",
           "valve_position": "Opt in only if your heating controller should consider reported demand.",
-          "report_heating_block": "Report confirmed window suspension and active mounting mode to heating controllers.",
-          "device_topic": "Leave blank for discovery, or enter the full device topic without /set."
+          "report_heating_block": "Report confirmed window suspension and active mounting mode to heating controllers."
         }
       }
     },
     "error": {
       "invalid_source": "Select a registered Danfoss Ally climate from Zigbee2MQTT.",
       "invalid_sensor": "Select a registered, enabled temperature sensor.",
-      "forwarding_requires_sensor": "Select an external room temperature sensor to enable forwarding.",
-      "invalid_topic": "Enter a valid MQTT device topic without wildcards or the /set suffix."
+      "forwarding_requires_sensor": "Select an external room temperature sensor to enable forwarding."
     },
     "abort": {
       "already_configured": "This physical thermostat is already configured.",
@@ -45,20 +42,17 @@
           "strategy": "Setpoint command strategy",
           "valve_position": "Expose reported valve demand",
           "report_heating_block": "Report native heating blocks",
-          "diagnostics": "Enable window and valve diagnostics",
-          "device_topic": "MQTT device topic override"
+          "diagnostics": "Enable window and valve diagnostics"
         },
         "data_description": {
           "forward_external_temperature": "Disable any existing external-temperature forwarding automation for this thermostat before enabling this option.",
-          "report_heating_block": "Report confirmed window suspension and active mounting mode to heating controllers.",
-          "device_topic": "Leave blank for discovery, or enter the full device topic without /set."
+          "report_heating_block": "Report confirmed window suspension and active mounting mode to heating controllers."
         }
       }
     },
     "error": {
       "invalid_sensor": "Select a registered, enabled temperature sensor.",
-      "forwarding_requires_sensor": "Select an external room temperature sensor to enable forwarding.",
-      "invalid_topic": "Enter a valid MQTT device topic without wildcards or the /set suffix."
+      "forwarding_requires_sensor": "Select an external room temperature sensor to enable forwarding."
     }
   },
   "selector": {
@@ -78,6 +72,9 @@
     "unsupported_mode": {"message": "The original thermostat does not support that HVAC mode."},
     "source_unavailable": {"message": "The original thermostat is unavailable."},
     "mqtt_disconnected": {"message": "Home Assistant is not connected to MQTT."},
-    "missing_topic": {"message": "The Zigbee2MQTT device topic could not be determined. Check discovery or add a topic override."}
+    "scheduled_setpoint_missing": {"message": "The native Zigbee2MQTT scheduled setpoint number is missing."},
+    "scheduled_setpoint_disabled": {"message": "The native Zigbee2MQTT scheduled setpoint number is disabled."},
+    "scheduled_setpoint_unavailable": {"message": "The native Zigbee2MQTT scheduled setpoint number is unavailable."},
+    "scheduled_setpoint_unit": {"message": "The native scheduled setpoint number must use a supported temperature unit."}
   }
 }

@@ -1,10 +1,8 @@
 """Mirror a Zigbee2MQTT climate and route its native setpoint commands."""
 
-import json
 import math
 from typing import Any
 
-from homeassistant.components import mqtt
 from homeassistant.components.climate import (
     ClimateEntity,
     ClimateEntityFeature,
@@ -12,7 +10,7 @@ from homeassistant.components.climate import (
     HVACMode,
 )
 from homeassistant.const import ATTR_FRIENDLY_NAME, UnitOfTemperature
-from homeassistant.core import Context, HomeAssistant, callback, split_entity_id
+from homeassistant.core import Context, HomeAssistant, State, callback, split_entity_id
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import translation
@@ -28,6 +26,7 @@ from .const import (
     CONF_STRATEGY,
     CONF_VALVE,
     DOMAIN,
+    MANUAL_COMMAND,
 )
 from .protocol import number, setpoint_key
 from .runtime import Thermostat
@@ -186,7 +185,7 @@ class AllyClimate(ClimateEntity):
         return attributes
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        """Publish one native command and wait for a separate state report."""
+        """Submit one native setpoint command and mirror the source report."""
         context = self._take_context()
         key = setpoint_key(self._strategy, context)
         value = number(kwargs.get("temperature"))
@@ -203,20 +202,38 @@ class AllyClimate(ClimateEntity):
         mode = kwargs.get("hvac_mode")
         if mode is not None and mode not in self.hvac_modes:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="unsupported_mode")
-        self._command_topic()
+        manual = key == MANUAL_COMMAND
+        if not self.source.connected:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="mqtt_disconnected")
+        if not manual:
+            self._scheduled_target()
         if mode is not None and mode != self.hvac_mode:
             await self._forward("set_hvac_mode", context, hvac_mode=mode)
-        topic = self._command_topic()
         # Don't deduplicate equal setpoints: a repeat can deliberately request
         # a manual reaction even when the confirmed target is unchanged.
-        await mqtt.async_publish(self.hass, f"{topic}/set", json.dumps({key: step}), qos=0, retain=False)
-
-    def _command_topic(self) -> str:
-        if not mqtt.is_connected(self.hass):
+        if not self.source.connected:
             raise HomeAssistantError(translation_domain=DOMAIN, translation_key="mqtt_disconnected")
-        if not (topic := self.source.topic):
-            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="missing_topic")
-        return topic
+        if manual:
+            temperature = TemperatureConverter.convert(step, UnitOfTemperature.CELSIUS, self.hass.config.units.temperature_unit)
+            await self._forward("set_temperature", context, temperature=temperature)
+        else:
+            target = self._scheduled_target()
+            unit = target.attributes.get("unit_of_measurement", UnitOfTemperature.CELSIUS)
+            if unit not in tuple(UnitOfTemperature):
+                raise HomeAssistantError(translation_domain=DOMAIN, translation_key="scheduled_setpoint_unit")
+            value = TemperatureConverter.convert(step, UnitOfTemperature.CELSIUS, unit)
+            await self.hass.services.async_call(
+                "number", "set_value", {"entity_id": target.entity_id, "value": value}, blocking=True, context=context,
+            )
+
+    def _scheduled_target(self) -> State:
+        if not self.available:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="source_unavailable")
+        if issue := self.source.command_entity_issue("scheduled_setpoint"):
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key=issue)
+        target = self.source.state("scheduled_setpoint")
+        assert target is not None
+        return target
 
     async def _forward(self, service: str, context: Context | None, **data: Any) -> None:
         if not self.available or not (entity_id := self.source.ids.get(CONF_SOURCE)):

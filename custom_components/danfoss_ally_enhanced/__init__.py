@@ -23,12 +23,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: AllyConfigEntry) -> bool
         raise ConfigEntryNotReady("The registered Danfoss Ally source is missing or disabled")
     if not await mqtt.async_wait_for_mqtt_client(hass):
         raise ConfigEntryNotReady("Home Assistant MQTT is not ready")
-    mqtt_entry = hass.config_entries.async_get_entry(source.config_entry_id or "")
-    prefix = mqtt_entry.options.get("discovery_prefix", "homeassistant") if mqtt_entry else "homeassistant"
     runtime = entry.runtime_data = Thermostat(hass, source, entry)
     runtime.loaded_platforms = platforms(entry)
     entry.async_on_unload(runtime.close)
-    await runtime.async_start(prefix)
+    runtime.start()
     await hass.config_entries.async_forward_entry_setups(entry, runtime.loaded_platforms)
     return True
 

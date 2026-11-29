@@ -1,12 +1,10 @@
 """Feed fresh room-temperature observations to one native thermostat."""
 
 import asyncio
-import json
 import logging
 from collections.abc import Callable
 from datetime import datetime
 
-from homeassistant.components import mqtt
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_RESTORED,
@@ -50,7 +48,7 @@ def centidegrees(state: State | None) -> int | None:
 
 
 class ExternalTemperature:
-    """Own the sensor listeners, deadline and one in-flight MQTT publish."""
+    """Own the sensor listeners, deadline and one in-flight service call."""
 
     def __init__(
         self, hass: HomeAssistant, entry: ConfigEntry,
@@ -62,9 +60,10 @@ class ExternalTemperature:
         self.sensor: str | None = None
         self.reading: tuple[int, float] | None = None
         self.latest_valid: tuple[int, float] | None = None
-        self.last_published: tuple[int, float] | None = None
+        self.last_submitted: tuple[int, float] | None = None
         self.last_attempt: datetime | None = None
-        self.last_publish_reason: str | None = None
+        self.last_submission: datetime | None = None
+        self.last_submission_reason: str | None = None
         self._attempt_at: float | None = None
         self._failed = False
         self._sensor_reason = "awaiting_measurement"
@@ -135,8 +134,8 @@ class ExternalTemperature:
         self.reconcile()
 
     def _plan(self, now: float) -> tuple[str | None, str | None, float | None]:
-        """Return suspension reason, publish reason, and next deadline."""
-        _topic, mode, unavailable = self.prerequisites()
+        """Return suspension reason, submission reason, and next deadline."""
+        _, mode, unavailable = self.prerequisites()
         if unavailable:
             return unavailable, None, None
         if not self.sensor:
@@ -150,10 +149,10 @@ class ExternalTemperature:
         assert mode is not None
         minimum, refresh = INTERVALS[mode]
         if self._failed and self._attempt_at is not None and now < self._attempt_at + minimum:
-            return "publish_failed", None, min(expiry, self._attempt_at + minimum)
-        if self.last_published is None:
+            return "command_failed", None, min(expiry, self._attempt_at + minimum)
+        if self.last_submitted is None:
             return None, "initial", None
-        last, sent = self.last_published
+        last, sent = self.last_submitted
         difference = abs(value - last)
         if difference >= IMMEDIATE_CHANGE:
             return None, "immediate change", None
@@ -180,43 +179,43 @@ class ExternalTemperature:
             self._last_suspension = suspended
         if reason:
             self._task = self.entry.async_create_task(
-                self.hass, self._publish(), "Ally external temperature publish", eager_start=False,
+                self.hass, self._submit(), "Ally external temperature command", eager_start=False,
             )
         elif self._deadline is not None:
             self._timer = self._call_at(self._deadline, self.reconcile)
 
-    async def _publish(self) -> None:
+    async def _submit(self) -> None:
         try:
             now = self._now()
             _, reason, _ = self._plan(now)
             if self._closed or not reason:
                 return
-            topic, _, _ = self.prerequisites()
-            assert topic is not None and self.reading is not None
+            entity_id, _, _ = self.prerequisites()
+            assert entity_id is not None and self.reading is not None
             value = self.reading[0]
             self._attempt_at = now
             self.last_attempt = dt_util.utcnow()
             try:
-                await mqtt.async_publish(
-                    self.hass, f"{topic}/set", json.dumps({"external_measured_room_sensor": value}),
-                    qos=0, retain=False,
+                await self.hass.services.async_call(
+                    "number", "set_value", {"entity_id": entity_id, "value": value}, blocking=True,
                 )
             except (HomeAssistantError, OSError):
-                # Never include broker exceptions, topics or payloads in logs.
+                # Native service errors can include private identifiers.
                 if not self._failed:
-                    _LOGGER.warning("External temperature MQTT publish failed; retrying after the normal interval")
+                    _LOGGER.warning("External temperature command failed; retrying after the normal interval")
                 self._failed = True
             else:
                 self._failed = False
-                self.last_published = (value, now)
-                self.last_publish_reason = reason
+                self.last_submitted = (value, now)
+                self.last_submission = dt_util.utcnow()
+                self.last_submission_reason = reason
         finally:
             self._task = None
             self.reconcile()
 
     @callback
     def close(self) -> None:
-        """Prevent new work and cancel all owned callbacks and publishing."""
+        """Prevent new work and cancel all owned callbacks and submissions."""
         self._closed = True
         self._unbind()
         if self._timer:
@@ -238,9 +237,10 @@ class ExternalTemperature:
             "cover_mode": {"on": "covered", "off": "exposed"}.get(mode),
             "latest_valid_source_c": self.latest_valid[0] / 100 if self.latest_valid else None,
             "latest_valid_source_age_seconds": max(0, now - self.latest_valid[1]) if self.latest_valid else None,
-            "last_published_c": self.last_published[0] / 100 if self.last_published else None,
-            "last_publish_attempt": self.last_attempt.isoformat() if self.last_attempt else None,
+            "last_submitted_c": self.last_submitted[0] / 100 if self.last_submitted else None,
+            "last_command_attempt": self.last_attempt.isoformat() if self.last_attempt else None,
+            "last_successful_submission": self.last_submission.isoformat() if self.last_submission else None,
             "next_evaluation_in_seconds": max(0, self._deadline - now) if self._deadline is not None else None,
-            "last_publish_reason": self.last_publish_reason,
+            "last_submission_reason": self.last_submission_reason,
             "physical_delivery_confirmed": False,
         }

@@ -17,12 +17,17 @@ from homeassistant import auth, bootstrap, config_entries, loader
 from homeassistant.components import mqtt
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.components.climate import HVACAction
+from homeassistant.components.climate.services import _async_service_temperature_set
 from homeassistant.components.config.config_entries import (
     _async_matching_config_entries_json_fragments,
 )
+from homeassistant.components.mqtt import entity as mqtt_entity
+from homeassistant.components.mqtt.climate import MqttClimate
+from homeassistant.components.mqtt.number import MqttNumber
+from homeassistant.components.number.services import _async_set_value
 from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, EntityCategory
-from homeassistant.core import Context, HomeAssistant, State
+from homeassistant.core import Context, HomeAssistant, ServiceCall, State
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import area_registry as ar
@@ -63,15 +68,21 @@ async def instance(tmp_path, monkeypatch, unused_tcp_port):
     assert await bootstrap.async_load_base_functionality(hass)
     hass.auth = await auth.auth_manager_from_config(hass, [], [])
 
-    subscriptions = {}
+    native_climates = set()
     connection = []
     connected = Mock(return_value=True)
-    publish = AsyncMock()
+    command = AsyncMock()
+    publish = command  # Existing cadence assertions count native submissions now.
+    native_call = type(hass.services).async_call
 
-    async def subscribe(_hass, topic, listener):
-        assert topic not in subscriptions
-        subscriptions[topic] = listener
-        return lambda: subscriptions.pop(topic)
+    async def route(registry, domain, service, data=None, **kwargs):
+        if (domain, service) == ("number", "set_value") or (
+            domain == "climate" and service in {"set_temperature", "set_hvac_mode"}
+            and (data or {}).get("entity_id") in native_climates
+        ):
+            await command(domain, service, data, **kwargs)
+            return None
+        return await native_call(registry, domain, service, data, **kwargs)
 
     def connection_status(_hass, listener):
         connection.append(listener)
@@ -80,10 +91,11 @@ async def instance(tmp_path, monkeypatch, unused_tcp_port):
     monkeypatch.setattr(mqtt, "async_setup_entry", AsyncMock(return_value=True))
     monkeypatch.setattr(mqtt, "async_unload_entry", AsyncMock(return_value=True))
     monkeypatch.setattr(mqtt, "async_wait_for_mqtt_client", AsyncMock(return_value=True))
-    monkeypatch.setattr(mqtt, "async_subscribe", subscribe)
+    monkeypatch.setattr(type(hass.services), "async_call", route)
     monkeypatch.setattr(mqtt, "async_subscribe_connection_status", connection_status)
     monkeypatch.setattr(mqtt, "is_connected", connected)
-    monkeypatch.setattr(mqtt, "async_publish", publish)
+    monkeypatch.setattr(mqtt, "async_publish", AsyncMock(side_effect=AssertionError("Direct MQTT publish")))
+    monkeypatch.setattr(mqtt, "async_subscribe", AsyncMock(side_effect=AssertionError("Direct MQTT subscription")))
     mqtt_entry = config_entries.ConfigEntry(
         domain="mqtt", title="MQTT", data={}, options={"discovery_prefix": "ha/custom"},
         source="user", version=1, minor_version=1, unique_id=None,
@@ -114,6 +126,7 @@ def add_source(instance, name, ieee):
         )
 
     climate = register("climate", "climate")
+    instance.native_climates.add(climate.entity_id)
     hass.states.async_set(climate.entity_id, "heat", ATTRS)
     return device, climate, register
 
@@ -126,13 +139,10 @@ async def flow(hass, source, **options):
     return result
 
 
-def advertise(instance, source, ieee, device_topic):
-    subscription = f"ha/custom/climate/{ieee}/+/config"
-    topic = subscription.replace("+", "climate")
-    instance.subscriptions[subscription](SimpleNamespace(topic=topic, payload=json.dumps({
-        "uniq_id": source.unique_id, "temp_stat_t": device_topic,
-        "temp_cmd_t": f"{device_topic}/set/{MANUAL_COMMAND}",
-    })))
+def native_number(hass, register, prop, value="20", **attrs):
+    item = register("number", prop)
+    hass.states.async_set(item.entity_id, value, attrs)
+    return item
 
 
 def entities(hass, entry):
@@ -168,9 +178,9 @@ async def add_forwarding(instance, mode="off", *, name="test_trv", ieee="0x00112
     _, source, register = add_source(instance, name, ieee)
     cover = register("switch", "switch_radiator_covered").entity_id
     hass.states.async_set(cover, mode)
+    native_number(hass, register, "external_measured_room_sensor", "2100")
     sensor = sensor or register("sensor", "room", device_class="temperature").entity_id
-    entry = (await flow(hass, source, external_sensor=sensor, forward_external_temperature=enabled,
-                        device_topic=f"mock/{name}"))["result"]
+    entry = (await flow(hass, source, external_sensor=sensor, forward_external_temperature=enabled))["result"]
     return entry, source.entity_id, sensor, cover
 
 
@@ -185,12 +195,12 @@ async def test_forwarding_binds_zigbee2mqtt_cover_switch_by_unique_id(instance):
     ieee = "0x0011223344556677"
     _, source, register = add_source(instance, "example", ieee)
     sensor = register("sensor", "room", device_class="temperature").entity_id
-    entry = (await flow(hass, source, external_sensor=sensor, forward_external_temperature=True,
-                        device_topic="mock/example"))["result"]
+    target = native_number(hass, register, "external_measured_room_sensor", "2100")
+    entry = (await flow(hass, source, external_sensor=sensor, forward_external_temperature=True))["result"]
     await room_report(hass, sensor, 21)
     instance.publish.assert_not_awaited()
     forwarder = entry.runtime_data.forwarder
-    assert forwarder.diagnostics()["suspension_reason"] == "unknown_cover_mode"
+    assert forwarder.diagnostics()["suspension_reason"] == "cover_missing"
 
     # Zigbee2MQTT discovery prefixes the switch unique ID, not the device property.
     cover = er.async_get(hass).async_get_or_create(
@@ -203,7 +213,7 @@ async def test_forwarding_binds_zigbee2mqtt_cover_switch_by_unique_id(instance):
     assert forwarder.diagnostics()["cover_mode"] == "covered"
     assert forwarder.diagnostics()["suspension_reason"] is None
     instance.publish.assert_awaited_once_with(
-        hass, "mock/example/set", '{"external_measured_room_sensor": 2100}', qos=0, retain=False,
+        "number", "set_value", {"entity_id": target.entity_id, "value": 2100}, blocking=True,
     )
 
 
@@ -215,7 +225,9 @@ async def test_forwarding_refresh_and_stale_recovery(instance, forwarding_clock,
     climate = entities(hass, entry)["climate"].entity_id
     stamp = hass.states.get(climate).last_reported
     await room_report(hass, sensor, 21.4)
-    instance.publish.assert_awaited_once_with(hass, "mock/test_trv/set", '{"external_measured_room_sensor": 2140}', qos=0, retain=False)
+    instance.command.assert_awaited_once_with("number", "set_value", {
+        "entity_id": entry.runtime_data.ids["external_temperature"], "value": 2140,
+    }, blocking=True)
     for minute in range(10, period, 10):
         forwarding_clock.advance(minute)
         await room_report(hass, sensor, 21.4)
@@ -225,7 +237,7 @@ async def test_forwarding_refresh_and_stale_recovery(instance, forwarding_clock,
     forwarding_clock.advance(period)
     await hass.async_block_till_done()
     assert instance.publish.await_count == 2
-    assert entry.runtime_data.forwarder.last_publish_reason == "periodic refresh"
+    assert entry.runtime_data.forwarder.last_submission_reason == "periodic refresh"
     forwarding_clock.advance(period * 2 - 1)
     await room_report(hass, sensor, 21.4, unrelated="metadata")
     forwarding_clock.advance(period * 2)
@@ -250,13 +262,13 @@ async def test_forwarding_thresholds_and_deadlines(instance, forwarding_clock):
     # A report coinciding with the timer must not start a second publish.
     await room_report(hass, sensor, 21.10)
     assert instance.publish.await_count == 2
-    assert entry.runtime_data.forwarder.last_publish_reason == "normal change"
+    assert entry.runtime_data.forwarder.last_submission_reason == "normal change"
     forwarding_clock.advance(6)
     await room_report(hass, sensor, 21.59)
     assert instance.publish.await_count == 2
     await room_report(hass, sensor, 21.60)
     assert instance.publish.await_count == 3
-    assert entry.runtime_data.forwarder.last_publish_reason == "immediate change"
+    assert entry.runtime_data.forwarder.last_submission_reason == "immediate change"
     hass.states.async_set(source, "unavailable")
     await room_report(hass, sensor, 21.70)
     forwarding_clock.advance(9)
@@ -281,7 +293,7 @@ async def test_forwarding_suspension_diagnostics_and_cleanup(instance, forwardin
     await room_report(hass, sensor, 70.52, "°F")
     instance.publish.assert_not_awaited()
     await room_report(hass, sensor, 70.52, "°F")
-    assert json.loads(instance.publish.await_args.args[2]) == {"external_measured_room_sensor": 2140}
+    assert instance.command.await_args.args[2]["value"] == 2140
     forwarding_clock.advance(10)
     await room_report(hass, sensor, 70.52, "°F")
     forwarding_clock.advance(29.99)
@@ -297,8 +309,8 @@ async def test_forwarding_suspension_diagnostics_and_cleanup(instance, forwardin
     assert instance.publish.await_count == 1
     data = await async_get_config_entry_diagnostics(hass, entry)
     snapshot = data["external_temperature"]
-    assert snapshot["suspension_reason"] == "unknown_cover_mode"
-    assert snapshot["last_published_c"] == 21.4
+    assert snapshot["suspension_reason"] == "cover_unavailable"
+    assert snapshot["last_submitted_c"] == 21.4
     assert snapshot["physical_delivery_confirmed"] is False
     assert all(private not in json.dumps(data) for private in (source, sensor, cover, "mock/test_trv", entry.entry_id))
     assert instance.publish.await_count == 1
@@ -316,19 +328,20 @@ async def test_forwarding_suspension_diagnostics_and_cleanup(instance, forwardin
 async def test_forwarding_shared_sensor_and_reload_pending(instance, forwarding_clock):
     hass = instance.hass
     entry, _, sensor, _ = await add_forwarding(instance)
-    _, _, _, _ = await add_forwarding(instance, "on", name="second", ieee="0x0011223344556688", sensor=sensor)
+    second, _, _, _ = await add_forwarding(instance, "on", name="second", ieee="0x0011223344556688", sensor=sensor)
     disabled, _, _, _ = await add_forwarding(instance, name="disabled", ieee="0x0011223344556699", sensor=sensor, enabled=False)
     assert (await async_get_config_entry_diagnostics(hass, disabled))["external_temperature"]["status"] == "disabled"
     await room_report(hass, sensor, 21)
     forwarding_clock.advance(5)
     await room_report(hass, sensor, 21.1)
-    assert [c.args[1] for c in instance.publish.await_args_list].count("mock/test_trv/set") == 1
-    assert [c.args[1] for c in instance.publish.await_args_list].count("mock/second/set") == 2
+    target = entry.runtime_data.ids["external_temperature"]
+    commands = [c.args[2]["entity_id"] for c in instance.command.await_args_list]
+    assert commands == [target, second.runtime_data.ids["external_temperature"], second.runtime_data.ids["external_temperature"]]
 
     started, cancelled = asyncio.Event(), asyncio.Event()
 
-    async def pending(_hass, topic, *_args, **_kwargs):
-        if topic == "mock/test_trv/set":
+    async def pending(_domain, _service, data, **_kwargs):
+        if data["entity_id"] == target:
             started.set()
             try:
                 await asyncio.Future()
@@ -343,7 +356,7 @@ async def test_forwarding_shared_sensor_and_reload_pending(instance, forwarding_
     await hass.async_block_till_done()
     instance.publish.reset_mock(side_effect=True)
     await room_report(hass, sensor, 22)
-    instance.publish.assert_awaited_once_with(hass, "mock/test_trv/set", '{"external_measured_room_sensor": 2200}', qos=0, retain=False)
+    instance.command.assert_awaited_once_with("number", "set_value", {"entity_id": target, "value": 2200}, blocking=True)
 
 
 @pytest.mark.parametrize(("value", "unit", "expected"), [
@@ -357,7 +370,7 @@ def test_forwarding_native_value_validation(value, unit, expected):
 
 
 @pytest.mark.asyncio
-async def test_forwarding_enablement_and_topic_recovery(instance, forwarding_clock):
+async def test_forwarding_enablement_and_number_recovery(instance, forwarding_clock):
     hass = instance.hass
     ieee = "0x0011223344556677"
     _, source, register = add_source(instance, "example", ieee)
@@ -375,22 +388,19 @@ async def test_forwarding_enablement_and_topic_recovery(instance, forwarding_clo
     )
     assert options["type"] == FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
-    advertise(instance, source, ieee, "mock/example")
-    await hass.async_block_till_done()
     instance.publish.assert_not_awaited()  # No seed from the already-present state.
-
-    topic = f"ha/custom/device/{ieee}/config"
-    listener = instance.subscriptions[topic]
-    listener(SimpleNamespace(topic=topic, payload=json.dumps({
-        "uniq_id": source.unique_id, "temp_stat_t": "mock/other",
-        "temp_cmd_t": f"mock/other/set/{MANUAL_COMMAND}",
-    })))
     await room_report(hass, sensor, 21)
     instance.publish.assert_not_awaited()
-    listener(SimpleNamespace(topic=topic, payload=""))
+    forwarder = entry.runtime_data.forwarder
+    assert forwarder.diagnostics()["suspension_reason"] == "external_temperature_missing"
+    target = native_number(hass, register, "external_measured_room_sensor", "unavailable")
     await hass.async_block_till_done()
-    instance.publish.assert_awaited_once()
-    assert instance.publish.await_args.args[1] == "mock/example/set"
+    assert forwarder.diagnostics()["suspension_reason"] == "external_temperature_unavailable"
+    hass.states.async_set(target.entity_id, "2100")
+    await hass.async_block_till_done()
+    instance.command.assert_awaited_once_with("number", "set_value", {
+        "entity_id": target.entity_id, "value": 2100,
+    }, blocking=True)
 
 
 @pytest.mark.asyncio
@@ -402,15 +412,15 @@ async def test_forwarding_failed_attempt_and_immediate_refresh_reset(instance, f
     instance.publish.side_effect = HomeAssistantError("mock broker error")
     await room_report(hass, sensor, 21.5)
     forwarder = entry.runtime_data.forwarder
-    assert forwarder.diagnostics()["last_published_c"] == 21
-    assert forwarder.diagnostics()["suspension_reason"] == "publish_failed"
+    assert forwarder.diagnostics()["last_submitted_c"] == 21
+    assert forwarder.diagnostics()["suspension_reason"] == "command_failed"
     await room_report(hass, sensor, 21.5)
     assert instance.publish.await_count == 2
     instance.publish.side_effect = None
     forwarding_clock.advance(7)
     await hass.async_block_till_done()
     assert instance.publish.await_count == 3
-    assert forwarder.last_publish_reason == "immediate change"
+    assert forwarder.last_submission_reason == "immediate change"
     forwarding_clock.advance(20)
     await room_report(hass, sensor, 21.5)
     forwarding_clock.advance(30)
@@ -419,7 +429,7 @@ async def test_forwarding_failed_attempt_and_immediate_refresh_reset(instance, f
     forwarding_clock.advance(37)
     await hass.async_block_till_done()
     assert instance.publish.await_count == 4
-    assert forwarder.last_publish_reason == "periodic refresh"
+    assert forwarder.last_submission_reason == "periodic refresh"
 
 
 @pytest.mark.asyncio
@@ -638,10 +648,11 @@ async def test_mirroring_discovery_association_and_lifecycle(instance):
         assert enhanced.attributes[key] == value
     assert enhanced.attributes["sensor_temperature_id"] == sensor.entity_id
 
-    topic = "custom/base/Room 1/TRV"
-    advertise(instance, source, ieee, topic)
+    target = native_number(hass, register, SCHEDULED_COMMAND)
+    await hass.async_block_till_done()
     await hass.services.async_call("climate", "set_temperature", {"entity_id": entity_id, "temperature": 23}, blocking=True)
-    instance.publish.assert_awaited_once_with(hass, f"{topic}/set", json.dumps({SCHEDULED_COMMAND: 23.0}), qos=0, retain=False)
+    assert instance.command.await_args.args == ("number", "set_value", {"entity_id": target.entity_id, "value": 23})
+    assert instance.command.await_count == 1
     assert hass.states.get(entity_id).attributes["temperature"] == 20
 
     for invalid in ("nan", 40):
@@ -654,15 +665,17 @@ async def test_mirroring_discovery_association_and_lifecycle(instance):
     assert disconnected.value.translation_key == "mqtt_disconnected"
     instance.connected.return_value = True
     instance.connection[0](True)
+    hass.states.async_set(target.entity_id, "unavailable")
     with pytest.raises(HomeAssistantError) as missing:
         await hass.services.async_call("climate", "set_temperature", {"entity_id": entity_id, "temperature": 23}, blocking=True)
-    assert missing.value.translation_key == "missing_topic"
-    renamed_topic = "custom/base/New name/TRV"
-    advertise(instance, source, ieee, renamed_topic)
-    await hass.services.async_call("climate", "set_temperature", {"entity_id": entity_id, "temperature": 23}, blocking=True)
-    assert instance.publish.await_args.args[1] == f"{renamed_topic}/set"
-
+    assert missing.value.translation_key == "scheduled_setpoint_unavailable"
     registry = er.async_get(hass)
+    target = registry.async_update_entity(target.entity_id, new_entity_id="number.renamed_schedule")
+    await hass.async_block_till_done()
+    hass.states.async_set(target.entity_id, "23")
+    await hass.services.async_call("climate", "set_temperature", {"entity_id": entity_id, "temperature": 23}, blocking=True)
+    assert instance.command.await_args.args[2]["entity_id"] == target.entity_id
+
     renamed = registry.async_update_entity(source.entity_id, new_entity_id="climate.renamed")
     registry.async_update_entity(sensor.entity_id, new_entity_id="sensor.renamed_room")
     await hass.async_block_till_done()
@@ -673,10 +686,9 @@ async def test_mirroring_discovery_association_and_lifecycle(instance):
     assert (await flow(hass, renamed))["reason"] == "already_configured"
 
     options = await hass.config_entries.options.async_init(entry.entry_id)
-    updated = await hass.config_entries.options.async_configure(options["flow_id"], {"strategy": "manual", "device_topic": "override/TRV"})
+    updated = await hass.config_entries.options.async_configure(options["flow_id"], {"strategy": "manual"})
     assert updated["type"] == FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
-    assert not instance.subscriptions
     assert len(instance.connection) == 1
     assert hass.states.get(entity_id).attributes["temperature"] == 23
     assert hass.states.get(linked["window_open"].entity_id).state == STATE_UNAVAILABLE
@@ -722,15 +734,17 @@ async def test_helper_entry_survives_device_reclassification(instance, monkeypat
 @pytest.mark.asyncio
 async def test_concurrent_contexts_and_independent_thermostats(instance):
     hass = instance.hass
-    _, source, _ = add_source(instance, "trv_a", "0x0011223344556677")
-    first = (await flow(hass, source, device_topic="base/A"))["result"]
+    _, source, register = add_source(instance, "trv_a", "0x0011223344556677")
+    schedule_a = native_number(hass, register, SCHEDULED_COMMAND)
+    first = (await flow(hass, source))["result"]
     original_runtime = first.runtime_data
     original_entity = entities(hass, first)["climate"]
     original_state = hass.states.get(original_entity.entity_id)
     original_report = original_state.last_reported
 
-    _, other, _ = add_source(instance, "trv_b", "0x0011223344556688")
-    second = (await flow(hass, other, device_topic="base/B"))["result"]
+    _, other, register = add_source(instance, "trv_b", "0x0011223344556688")
+    schedule_b = native_number(hass, register, SCHEDULED_COMMAND)
+    second = (await flow(hass, other))["result"]
     assert first.runtime_data is original_runtime
     assert entities(hass, first)["climate"] == original_entity
     assert hass.states.get(original_entity.entity_id).last_reported == original_report
@@ -739,27 +753,160 @@ async def test_concurrent_contexts_and_independent_thermostats(instance):
     started, finish = asyncio.Event(), asyncio.Event()
     messages = []
 
-    async def publish(_hass, topic, payload, **_kwargs):
-        messages.append((topic, json.loads(payload)))
+    async def submit(domain, service, data, *, context, blocking):
+        assert blocking
+        messages.append((domain, service, data, context))
         if len(messages) == 1:
             started.set()
             await finish.wait()
 
-    instance.publish.side_effect = publish
+    instance.command.side_effect = submit
 
     async def send(entity_id, value, context=None):
         await hass.services.async_call("climate", "set_temperature", {"entity_id": entity_id, "temperature": value}, blocking=True, context=context)
 
     user = await hass.auth.async_create_user("Test user")
-    active = asyncio.create_task(send(entity_a, 21, Context(user_id=user.id)))
+    manual = Context(user_id=user.id)
+    scheduled = Context(parent_id="automation")
+    active = asyncio.create_task(send(entity_a, 21, manual))
     try:
         await asyncio.wait_for(started.wait(), timeout=3)
-        await send(entity_a, 22, Context(parent_id="automation"))
+        await send(entity_a, 22, scheduled)
         await send(entity_b, 23)
     finally:
         finish.set()
         await active
-    assert messages == [("base/A/set", {MANUAL_COMMAND: 21}), ("base/A/set", {SCHEDULED_COMMAND: 22}), ("base/B/set", {SCHEDULED_COMMAND: 23})]
+    assert messages[:2] == [
+        ("climate", "set_temperature", {"entity_id": source.entity_id, "temperature": 21}, manual),
+        ("number", "set_value", {"entity_id": schedule_a.entity_id, "value": 22}, scheduled),
+    ]
+    assert messages[2][:3] == ("number", "set_value", {"entity_id": schedule_b.entity_id, "value": 23})
+
+
+@pytest.mark.asyncio
+async def test_native_mqtt_command_equivalence(instance, forwarding_clock, monkeypatch):
+    """Run Core's actual service handlers and MQTT entities using synthetic discovery."""
+    hass = instance.hass
+    _, source, register = add_source(instance, "example", "0x0011223344556677")
+    sensor = register("sensor", "room", device_class="temperature").entity_id
+    hass.states.async_set(register("switch", "switch_radiator_covered").entity_id, "on")
+    scheduled = native_number(hass, register, SCHEDULED_COMMAND)
+    prop = "external_measured_room_sensor"
+    external = native_number(hass, register, prop, "2144")
+    root = "zigbee2mqtt/fixture"
+    climate = MqttClimate(hass, MqttClimate.config_schema()({
+        "unique_id": source.unique_id, "temperature_command_topic": f"{root}/set/{MANUAL_COMMAND}",
+        "temperature_state_topic": root, "temperature_state_template": "{{ value_json.occupied_heating_setpoint }}",
+        "temperature_unit": "C", "min_temp": 5, "max_temp": 35, "temp_step": 0.5, "modes": ["heat", "off"],
+        "mode_command_topic": f"{root}/set/system_mode",
+        "mode_state_topic": root,
+    }), instance.mqtt_entry, None)
+
+    def mqtt_number(entry, name, low, high, step, **extra):
+        return MqttNumber(hass, MqttNumber.config_schema()({
+            "unique_id": entry.unique_id, "command_topic": f"{root}/set/{name}", "state_topic": root,
+            "value_template": "{{ value_json." + name + " }}", "min": low, "max": high, "step": step, **extra,
+        }), instance.mqtt_entry, None)
+
+    native = {
+        source.entity_id: climate,
+        scheduled.entity_id: mqtt_number(scheduled, SCHEDULED_COMMAND, 5, 35, 0.5, unit_of_measurement="°C"),
+        external.entity_id: mqtt_number(external, prop, -8000, 3500, 1),
+    }
+    for entity_id, entity in native.items():
+        entity.entity_id = entity_id
+    send = AsyncMock()
+    monkeypatch.setattr(mqtt_entity, "async_publish", send)
+    monkeypatch.setattr(mqtt_entity, "log_message", Mock())
+
+    async def handler(domain, service, data, *, blocking, context=None):
+        assert blocking
+        entity = native[data["entity_id"]]
+        values = {k: v for k, v in data.items() if k != "entity_id"}
+        if domain == "number":
+            values["value"] = float(values["value"])
+        call = ServiceCall(hass, domain, service, values, context)
+        if service == "set_hvac_mode":
+            await entity.async_set_hvac_mode(values["hvac_mode"])
+        else:
+            await (_async_set_value if domain == "number" else _async_service_temperature_set)(entity, call)
+
+    instance.command.side_effect = handler
+    entry = (await flow(hass, source, external_sensor=sensor, forward_external_temperature=True))["result"]
+    enhanced = entities(hass, entry)["climate"].entity_id
+    user = await hass.auth.async_create_user("Test user")
+    for context in (Context(user_id=user.id), None):
+        for _ in range(2):
+            await hass.services.async_call("climate", "set_temperature", {
+                "entity_id": enhanced, "temperature": 22.26,
+            }, blocking=True, context=context)
+    await room_report(hass, sensor, 21.44)
+    forwarding_clock.advance(15)
+    await room_report(hass, sensor, 21.44)
+    forwarding_clock.advance(30)
+    await hass.async_block_till_done()
+    assert [(c.args[1], float(c.args[2]), c.args[3:5]) for c in send.await_args_list] == [
+        (f"{root}/set/{MANUAL_COMMAND}", 22.5, (0, False)),
+        (f"{root}/set/{MANUAL_COMMAND}", 22.5, (0, False)),
+        (f"{root}/set/{SCHEDULED_COMMAND}", 22.5, (0, False)),
+        (f"{root}/set/{SCHEDULED_COMMAND}", 22.5, (0, False)),
+        (f"{root}/set/{prop}", 2144, (0, False)),
+        (f"{root}/set/{prop}", 2144, (0, False)),
+    ]
+    assert hass.states.get(enhanced).attributes["temperature"] == 20
+    hass.states.async_set(source.entity_id, "heat", {**ATTRS, "hvac_modes": ["heat", "off"]})
+    await hass.async_block_till_done()
+    for strategy, ctx, prop in (("manual", None, MANUAL_COMMAND), ("scheduled", Context(user_id=user.id), SCHEDULED_COMMAND)):
+        hass.config_entries.async_update_entry(entry, options={**entry.options, "strategy": strategy})
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        send.reset_mock()
+        await hass.services.async_call("climate", "set_temperature", {
+            "entity_id": enhanced, "temperature": 23, "hvac_mode": "off",
+        }, blocking=True, context=ctx)
+        assert [c.args[1] for c in send.await_args_list] == [f"{root}/set/system_mode", f"{root}/set/{prop}"]
+
+
+@pytest.mark.asyncio
+async def test_scheduled_number_binding_and_legacy_override(instance):
+    hass = instance.hass
+    registry = er.async_get(hass)
+    _, source, register = add_source(instance, "example", "0x0011223344556677")
+    other, _, _ = add_source(instance, "other", "0x0011223344556688")
+    entry = (await flow(hass, source))["result"]
+    climate = entities(hass, entry)["climate"]
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "device_topic": "obsolete/topic"})
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entities(hass, entry)["climate"] == climate
+    stamp = hass.states.get(climate.entity_id).last_reported
+    number_entity = native_number(hass, register, SCHEDULED_COMMAND)
+
+    async def submit(error=None):
+        args = {"entity_id": climate.entity_id, "temperature": 22}
+        if error:
+            with pytest.raises(HomeAssistantError) as exc:
+                await hass.services.async_call("climate", "set_temperature", args, blocking=True)
+            assert exc.value.translation_key == error
+            instance.command.assert_not_awaited()
+        else:
+            await hass.services.async_call("climate", "set_temperature", args, blocking=True)
+
+    registry.async_update_entity(number_entity.entity_id, device_id=other.id)
+    await hass.async_block_till_done()
+    await submit("scheduled_setpoint_missing")
+    registry.async_update_entity(number_entity.entity_id, device_id=source.device_id, disabled_by=er.RegistryEntryDisabler.USER)
+    await hass.async_block_till_done()
+    await submit("scheduled_setpoint_disabled")
+    registry.async_remove(number_entity.entity_id)
+    await hass.async_block_till_done()
+    await submit("scheduled_setpoint_missing")
+    restored = native_number(hass, register, SCHEDULED_COMMAND)
+    registry.async_update_entity(restored.entity_id, disabled_by=None)
+    await hass.async_block_till_done()
+    assert hass.states.get(climate.entity_id).last_reported == stamp
+    await submit()
+    assert instance.command.await_args.args == ("number", "set_value", {"entity_id": restored.entity_id, "value": 22})
 
 
 @pytest.mark.asyncio
@@ -795,7 +942,7 @@ async def test_latest_known_demand_and_regulation(instance, monkeypatch):
     status = register("sensor", "system_status_code").entity_id
     for entity_id, value in ((demand, "30"), (window, "closed"), (external, "off"), (adaptation, "found"), (status, "ok")):
         hass.states.async_set(entity_id, value)
-    entry = (await flow(hass, source, diagnostics=True, valve_position=True, device_topic="base/A"))["result"]
+    entry = (await flow(hass, source, diagnostics=True, valve_position=True))["result"]
     linked = entities(hass, entry)
     climate = linked["climate"].entity_id
     valve = linked["valve_alarm"].entity_id
@@ -1179,7 +1326,7 @@ async def test_optional_alarm_and_forwarding(instance):
         **ATTRS, "min_temp": 10, "max_temp": 25, "supported_features": 17,
         "hvac_modes": ["heat", "off"], "preset_modes": ["away"], "preset_mode": "away",
     })
-    entry = (await flow(hass, source, diagnostics=True, device_topic="base/A"))["result"]
+    entry = (await flow(hass, source, diagnostics=True))["result"]
     linked = entities(hass, entry)
     assert set(linked) == {"climate", "window_open"}
     entity_id = linked["climate"].entity_id

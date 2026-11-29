@@ -23,13 +23,11 @@ from .const import (
     CONF_HEATING_BLOCK,
     CONF_SOURCE,
     CONF_STRATEGY,
-    CONF_TOPIC,
     CONF_VALVE,
     DOMAIN,
     MANUAL,
     SCHEDULED,
 )
-from .protocol import valid_device_topic
 from .runtime import ally_source
 
 
@@ -51,7 +49,6 @@ def schema(sources: list[str] | None = None) -> probatio.Schema:
         probatio.Required(CONF_VALVE, default=False): selector.BooleanSelector(),
         probatio.Required(CONF_HEATING_BLOCK, default=True): selector.BooleanSelector(),
         probatio.Required(CONF_DIAGNOSTICS, default=False): selector.BooleanSelector(),
-        probatio.Optional(CONF_TOPIC): selector.TextSelector(),
     })
     return probatio.Schema(fields)
 
@@ -65,11 +62,6 @@ def validate_options(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict[st
         if key in data
     }
     errors = {}
-    if topic := data.get(CONF_TOPIC):
-        if valid_device_topic(topic):
-            options[CONF_TOPIC] = topic
-        else:
-            errors[CONF_TOPIC] = "invalid_topic"
     if entity_id := data.get(CONF_EXTERNAL):
         registry = er.async_get(hass)
         resolved = er.async_resolve_entity_id(registry, entity_id)

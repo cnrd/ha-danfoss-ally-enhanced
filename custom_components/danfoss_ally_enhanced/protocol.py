@@ -1,9 +1,7 @@
 """Zigbee2MQTT discovery and Danfoss telemetry interpretation."""
 
-import json
 import math
 import re
-from collections.abc import Mapping
 from typing import Any
 
 from homeassistant.core import Context
@@ -37,65 +35,6 @@ def number(value: Any) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) else None
-
-
-def valid_device_topic(topic: Any) -> bool:
-    """Validate a complete MQTT device topic (not its /set endpoint)."""
-    if not isinstance(topic, str) or not topic.strip() or topic.endswith("/set"):
-        return False
-    try:
-        return not any(c in topic for c in "+#\x00") and len(topic.encode()) <= 65531
-    except UnicodeError:
-        return False
-
-
-def _expand(topic: Any, prefix: Any) -> str:
-    if not isinstance(topic, str):
-        return ""
-    if isinstance(prefix, str) and topic.startswith("~"):
-        return prefix + topic[1:]
-    if isinstance(prefix, str) and topic.endswith("~"):
-        return topic[:-1] + prefix
-    return topic
-
-
-def discovery_topic(payload: str, unique_id: str) -> str | None:
-    """Resolve a device topic from a matching climate discovery component."""
-    try:
-        doc = json.loads(payload)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(doc, Mapping):
-        return None
-    components = doc.get("components", doc.get("cmps"))
-    candidates = components.values() if isinstance(components, Mapping) else (doc,)
-    matches = set()
-    for candidate in candidates:
-        if not isinstance(candidate, Mapping):
-            continue
-        if candidate.get("unique_id", candidate.get("uniq_id")) != unique_id:
-            continue
-        if candidate.get("platform", candidate.get("p", "climate")) != "climate":
-            continue
-        command = candidate.get("temperature_command_topic", candidate.get("temp_cmd_t"))
-        state = candidate.get("temperature_state_topic", candidate.get("temp_stat_t"))
-        prefix = candidate.get("~", doc.get("~"))
-
-        command, state = _expand(command, prefix), _expand(state, prefix)
-        # Only route standard Zigbee2MQTT command discovery. A generic /set
-        # endpoint also needs the matching device state topic as corroboration.
-        suffix = f"/set/{MANUAL_COMMAND}"
-        if command.endswith(suffix):
-            topic = command.removesuffix(suffix)
-            if state and state != topic:
-                continue
-        elif state and command == f"{state}/set":
-            topic = state
-        else:
-            continue
-        if valid_device_topic(topic):
-            matches.add(topic)
-    return next(iter(matches)) if len(matches) == 1 else None
 
 
 def window_open(internal: str | None, external: str | None) -> bool | None:

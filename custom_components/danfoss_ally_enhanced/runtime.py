@@ -18,9 +18,9 @@ from homeassistant.helpers.event import (
     async_track_state_report_event,
 )
 
-from .const import CONF_EXTERNAL, CONF_FORWARD, CONF_SOURCE, CONF_TOPIC
+from .const import CONF_EXTERNAL, CONF_FORWARD, CONF_SOURCE
 from .forwarding import ExternalTemperature
-from .protocol import CLIMATE_UID, discovery_topic, number
+from .protocol import CLIMATE_UID, number
 
 RELATED = {
     "demand": ("sensor", "pi_heating_demand"),
@@ -29,6 +29,11 @@ RELATED = {
     "adaptation": ("sensor", "adaptation_run_status"),
     "mounted": ("binary_sensor", "mounted_mode_active"),
     "status": ("sensor", "system_status_code"),
+    "scheduled_setpoint": ("number", "occupied_heating_setpoint_scheduled"),
+}
+FORWARDING_ENTITIES = {
+    "cover": ("switch", "switch_radiator_covered"),
+    "external_temperature": ("number", "external_measured_room_sensor"),
 }
 
 
@@ -56,7 +61,7 @@ def ally_source(hass: HomeAssistant, entity_id: str) -> er.RegistryEntry | None:
 
 
 class Thermostat:
-    """Resolve stable registry references and keep discovery current."""
+    """Resolve stable registry references for the native entities."""
 
     def __init__(
         self, hass: HomeAssistant, source: er.RegistryEntry, entry: ConfigEntry,
@@ -64,17 +69,15 @@ class Thermostat:
         self.hass = hass
         self.registry = er.async_get(hass)
         self.source_uuid = source.id
-        self.source_unique_id = source.unique_id
         match = CLIMATE_UID.fullmatch(source.unique_id)
         assert match is not None
         self.ieee = match[1]
         self.device_id = source.device_id
         self.device = async_entity_id_to_device(hass, source.id)
         self.external_uuid = entry.options.get(CONF_EXTERNAL)
-        self.override = entry.options.get(CONF_TOPIC)
         self.loaded_platforms: list[Platform] = []
         self.ids: dict[str, str] = {}
-        self._topics: dict[str, str] = {}
+        self._disabled: dict[str, str] = {}
         self._listeners: list[Callable[[bool], None]] = []
         self._stop: list[Callable[[], None]] = []
         self._untrack: Callable[[], None] | None = None
@@ -85,24 +88,13 @@ class Thermostat:
             if entry.options.get(CONF_FORWARD) else None
         )
 
-    @property
-    def topic(self) -> str | None:
-        """Return the override or unambiguous, currently advertised topic."""
-        topics = set(self._topics.values())
-        return self.override or (next(iter(topics)) if len(topics) == 1 else None)
-
-    async def async_start(self, discovery_prefix: str) -> None:
-        """Listen to registry, source states and only this device's discovery."""
-        self._bind_states()
+    @callback
+    def start(self) -> None:
+        """Listen to registry, native states and broker connection status."""
         self._mqtt_connected = mqtt.is_connected(self.hass)
+        self._bind_states()
         self._stop.append(self.hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, self._registry_changed))
         self._stop.append(mqtt.async_subscribe_connection_status(self.hass, self._connection))
-        if not self.override:
-            for topic in (
-                f"{discovery_prefix}/climate/{self.ieee}/+/config",
-                f"{discovery_prefix}/device/{self.ieee}/config",
-            ):
-                self._stop.append(await mqtt.async_subscribe(self.hass, topic, self._discovery))
         if self.forwarder:
             self.forwarder.reconcile()
 
@@ -135,20 +127,7 @@ class Thermostat:
     @callback
     def _connection(self, connected: bool) -> None:
         self._mqtt_connected = connected
-        if not connected:
-            # Retained discovery is replayed by Core's MQTT resubscription.
-            # Do not send to a pre-disconnect name if it changed meanwhile.
-            self._topics.clear()
         self._notify()
-        if self.forwarder:
-            self.forwarder.reconcile()
-
-    @callback
-    def _discovery(self, message: mqtt.ReceiveMessage) -> None:
-        if topic := discovery_topic(message.payload, self.source_unique_id):
-            self._topics[message.topic] = topic
-        else:
-            self._topics.pop(message.topic, None)
         if self.forwarder:
             self.forwarder.reconcile()
 
@@ -158,6 +137,7 @@ class Thermostat:
         item = self.registry.async_get(entity_id)
         if (
             entity_id in self.ids.values()
+            or entity_id in self._disabled.values()
             or event.data.get("old_entity_id") in self.ids.values()
             or (item and (item.id in (self.source_uuid, self.external_uuid)
                           or (item.device_id == self.device_id and item.platform == "mqtt")))
@@ -176,15 +156,20 @@ class Thermostat:
                 and (key != CONF_SOURCE or item.device_id == self.device_id)
             ):
                 ids[key] = item.entity_id
-        related = RELATED | {"cover": ("switch", "switch_radiator_covered")} if self.forwarder else RELATED
+        related = RELATED | FORWARDING_ENTITIES if self.forwarder else RELATED
+        disabled = {}
         for key, (domain, prop) in related.items():
             unique_id = f"{self.ieee}_{prop}_zigbee2mqtt"
             if (
                 (entity_id := self.registry.async_get_entity_id(domain, "mqtt", unique_id))
-                and (item := self.registry.async_get(entity_id)) and not item.disabled
+                and (item := self.registry.async_get(entity_id))
                 and item.device_id == self.device_id
             ):
-                ids[key] = entity_id
+                if item.disabled:
+                    disabled[key] = entity_id
+                else:
+                    ids[key] = entity_id
+        self._disabled = disabled
         if ids == self.ids:
             return
         self.ids = ids
@@ -225,29 +210,40 @@ class Thermostat:
     def _state_changed(self, event: Event) -> None:
         entity_id = event.data["entity_id"]
         is_source = entity_id == self.ids.get(CONF_SOURCE)
-        if entity_id != self.ids.get("cover"):
+        if entity_id not in (self.ids.get("cover"), self.ids.get("external_temperature"), self.ids.get("scheduled_setpoint")):
             self._notify(source_report=is_source)
-        if self.forwarder and (is_source or entity_id == self.ids.get("cover")):
+        if self.forwarder and (is_source or entity_id in (self.ids.get("cover"), self.ids.get("external_temperature"))):
             self.forwarder.reconcile()
+
+    @property
+    def connected(self) -> bool:
+        """Guard the interval before Core updates the native availability state."""
+        return self._mqtt_connected and mqtt.is_connected(self.hass)
+
+    def command_entity_issue(self, key: str) -> str | None:
+        """Explain why a native command entity cannot be used."""
+        if key in self._disabled:
+            return f"{key}_disabled"
+        if key not in self.ids:
+            return f"{key}_missing"
+        if not (state := self.state(key)) or state.attributes.get(ATTR_RESTORED):
+            return f"{key}_unavailable"
+        return None
 
     def _forwarding_prerequisites(self) -> tuple[str | None, str | None, str | None]:
         cover = self.state("cover")
         mode = cover.state if cover and not cover.attributes.get(ATTR_RESTORED) and cover.state in ("on", "off") else None
-        topic = self.topic
         source = self.state(CONF_SOURCE)
-        if not self._mqtt_connected or not mqtt.is_connected(self.hass):
+        if not self.connected:
             reason = "mqtt_disconnected"
         elif not source or source.attributes.get(ATTR_RESTORED):
             # Zigbee2MQTT's native climate availability combines bridge and
             # device availability when the latter is enabled on the bridge.
             reason = "native_climate_unavailable"
-        elif not topic:
-            reason = "missing_or_ambiguous_topic"
-        elif mode is None:
-            reason = "unknown_cover_mode"
         else:
-            reason = None
-        return topic, mode, reason
+            reason = (self.command_entity_issue("cover") or ("unknown_cover_mode" if mode is None else None)
+                      or self.command_entity_issue("external_temperature"))
+        return self.ids.get("external_temperature"), mode, reason
 
     def heating_block(self) -> str | None:
         """Return the highest-priority confirmed native heating block."""

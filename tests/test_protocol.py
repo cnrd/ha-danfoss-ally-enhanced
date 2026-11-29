@@ -1,7 +1,5 @@
 """Offline tests for the Danfoss and Zigbee2MQTT contracts."""
 
-import json
-
 import pytest
 from homeassistant.core import Context
 
@@ -10,15 +8,11 @@ from custom_components.danfoss_ally_enhanced.const import (
     SCHEDULED_COMMAND,
 )
 from custom_components.danfoss_ally_enhanced.protocol import (
-    discovery_topic,
     number,
     setpoint_key,
-    valid_device_topic,
     valve_alarm,
     window_open,
 )
-
-UID = "0x0011223344556677_climate_zigbee2mqtt"
 
 
 @pytest.mark.parametrize(("strategy", "user", "parent", "key"), [
@@ -32,31 +26,6 @@ UID = "0x0011223344556677_climate_zigbee2mqtt"
 def test_routing(strategy, user, parent, key):
     assert setpoint_key(strategy, Context(user_id=user, parent_id=parent)) == key
     assert setpoint_key("automatic", None) == SCHEDULED_COMMAND
-
-
-def test_discovery():
-    device = "custom/zigbee/Room 1/TRV"
-    payload = {
-        "uniq_id": UID,
-        "temp_cmd_t": f"{device}/set/{MANUAL_COMMAND}",
-        "temp_stat_t": device,
-        "curr_temp_t": device,
-        "curr_temp_tpl": "{{ value_json.local_temperature }}",
-        "o": {"name": "Zigbee2MQTT", "sw": "2.14.3"},
-        "min_temp": 5,
-        "max_temp": 35,
-        "temp_step": 0.5,
-        "modes": ["heat"],
-    }
-    assert discovery_topic(json.dumps(payload), UID) == device
-    assert discovery_topic(json.dumps(payload), "other") is None
-    assert discovery_topic("", UID) is None
-    assert discovery_topic(json.dumps({**payload, "temp_stat_t": "different"}), UID) is None
-    assert discovery_topic(json.dumps({**payload, "temp_cmd_t": f"{device}/set/{SCHEDULED_COMMAND}"}), UID) is None
-    component = {"p": "climate", "unique_id": UID, "temperature_command_topic": "~/set", "temperature_state_topic": "~"}
-    assert discovery_topic(json.dumps({"~": device, "cmps": {"climate": component}}), UID) == device
-    assert not valid_device_topic("custom/+/trv")
-    assert not valid_device_topic("custom/trv/set")
 
 
 @pytest.mark.parametrize(("internal", "off", "on", "indeterminate"), [
