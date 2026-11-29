@@ -166,7 +166,7 @@ def forwarding_clock(monkeypatch):
 async def add_forwarding(instance, mode="off", *, name="test_trv", ieee="0x0011223344556677", sensor=None, enabled=True):
     hass = instance.hass
     _, source, register = add_source(instance, name, ieee)
-    cover = register("switch", "radiator_covered").entity_id
+    cover = register("switch", "switch_radiator_covered").entity_id
     hass.states.async_set(cover, mode)
     sensor = sensor or register("sensor", "room", device_class="temperature").entity_id
     entry = (await flow(hass, source, external_sensor=sensor, forward_external_temperature=enabled,
@@ -177,6 +177,34 @@ async def add_forwarding(instance, mode="off", *, name="test_trv", ieee="0x00112
 async def room_report(hass, sensor, value, unit="°C", **attrs):
     hass.states.async_set(sensor, str(value), {"unit_of_measurement": unit, **attrs})
     await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_forwarding_binds_zigbee2mqtt_cover_switch_by_unique_id(instance):
+    hass = instance.hass
+    ieee = "0x0011223344556677"
+    _, source, register = add_source(instance, "example", ieee)
+    sensor = register("sensor", "room", device_class="temperature").entity_id
+    entry = (await flow(hass, source, external_sensor=sensor, forward_external_temperature=True,
+                        device_topic="mock/example"))["result"]
+    await room_report(hass, sensor, 21)
+    instance.publish.assert_not_awaited()
+    forwarder = entry.runtime_data.forwarder
+    assert forwarder.diagnostics()["suspension_reason"] == "unknown_cover_mode"
+
+    # Zigbee2MQTT discovery prefixes the switch unique ID, not the device property.
+    cover = er.async_get(hass).async_get_or_create(
+        "switch", "mqtt", f"{ieee}_switch_radiator_covered_zigbee2mqtt",
+        device_id=source.device_id, config_entry=instance.mqtt_entry,
+        suggested_object_id="renamed_cover_switch",
+    )
+    hass.states.async_set(cover.entity_id, "on")
+    await hass.async_block_till_done()
+    assert forwarder.diagnostics()["cover_mode"] == "covered"
+    assert forwarder.diagnostics()["suspension_reason"] is None
+    instance.publish.assert_awaited_once_with(
+        hass, "mock/example/set", '{"external_measured_room_sensor": 2100}', qos=0, retain=False,
+    )
 
 
 @pytest.mark.asyncio
@@ -334,7 +362,7 @@ async def test_forwarding_enablement_and_topic_recovery(instance, forwarding_clo
     ieee = "0x0011223344556677"
     _, source, register = add_source(instance, "example", ieee)
     sensor = register("sensor", "room", device_class="temperature").entity_id
-    hass.states.async_set(register("switch", "radiator_covered").entity_id, "on")
+    hass.states.async_set(register("switch", "switch_radiator_covered").entity_id, "on")
     entry = (await flow(hass, source, external_sensor=sensor))["result"]
     await room_report(hass, sensor, 21)
     instance.publish.assert_not_awaited()

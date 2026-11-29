@@ -176,7 +176,7 @@ class Thermostat:
                 and (key != CONF_SOURCE or item.device_id == self.device_id)
             ):
                 ids[key] = item.entity_id
-        related = RELATED | {"cover": ("switch", "radiator_covered")} if self.forwarder else RELATED
+        related = RELATED | {"cover": ("switch", "switch_radiator_covered")} if self.forwarder else RELATED
         for key, (domain, prop) in related.items():
             unique_id = f"{self.ieee}_{prop}_zigbee2mqtt"
             if (
