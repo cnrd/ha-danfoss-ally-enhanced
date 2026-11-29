@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import probatio
@@ -73,7 +74,9 @@ def schema(sources: list[str] | None = None) -> probatio.Schema:
 
 
 @callback
-def validate_options(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+def validate_options(
+    hass: HomeAssistant, data: dict[str, Any], previous: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
     """Validate optional fields and store sensor UUID instead of its name."""
     options = {
         key: data[key]
@@ -81,21 +84,25 @@ def validate_options(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict[st
         if key in data
     }
     errors = {}
-    if entity_id := data.get(CONF_EXTERNAL):
-        registry = er.async_get(hass)
-        resolved = er.async_resolve_entity_id(registry, entity_id)
-        item = registry.async_get(resolved) if resolved else None
-        state = hass.states.get(resolved) if resolved else None
+    registry = er.async_get(hass)
+    previous = previous or {}
+    if ref := data.get(CONF_EXTERNAL):
+        item = registry.async_get(ref)
+        state = hass.states.get(item.entity_id) if item else None
         device_class = (
             (item.device_class or item.original_device_class) if item else None
         ) or (state.attributes.get("device_class") if state else None)
-        if not item or item.disabled or item.domain != "sensor" or device_class != "temperature":
+        if item is None and ref == previous.get(CONF_EXTERNAL):
+            options[CONF_EXTERNAL] = ref
+        elif not item or item.disabled or item.domain != "sensor" or (
+            device_class != "temperature" and not (device_class is None and item.id == previous.get(CONF_EXTERNAL))
+        ):
             errors[CONF_EXTERNAL] = "invalid_sensor"
         else:
             options[CONF_EXTERNAL] = item.id
     if data.get(CONF_FORWARD) and not data.get(CONF_EXTERNAL):
         errors[CONF_EXTERNAL] = "forwarding_requires_sensor"
-    registry = er.async_get(hass)
+    previous_contacts = set(previous.get(CONF_CONTACTS, []))
     contacts = []
     for ref in data.get(CONF_CONTACTS) or []:
         item = registry.async_get(ref)
@@ -103,12 +110,16 @@ def validate_options(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict[st
         device_class = ((item.device_class or item.original_device_class) if item else None) or (
             state.attributes.get("device_class") if state else None
         )
-        if (not item or item.disabled or item.domain != Platform.BINARY_SENSOR
-            or device_class not in CONTACT_CLASSES or item.platform == DOMAIN):
+        if item is None and ref in previous_contacts:
+            contact = ref
+        elif (not item or item.disabled or item.domain != Platform.BINARY_SENSOR or item.platform == DOMAIN
+              or (device_class not in CONTACT_CLASSES and not (device_class is None and item.id in previous_contacts))):
             errors[CONF_CONTACTS] = "invalid_contact"
             break
-        if item.id not in contacts:
-            contacts.append(item.id)
+        else:
+            contact = item.id
+        if contact not in contacts:
+            contacts.append(contact)
     if contacts:
         options[CONF_CONTACTS] = contacts
     elif data.get(CONF_WINDOW):
@@ -163,15 +174,15 @@ class AllyOptionsFlow(OptionsFlowWithReload):
         """Edit routing and optional telemetry."""
         errors = {}
         if user_input is not None:
-            options, errors = validate_options(self.hass, user_input)
+            options, errors = validate_options(self.hass, user_input, self.config_entry.options)
             if not errors:
                 return self.async_create_entry(data=options)
         suggested = dict(self.config_entry.options) if user_input is None else user_input.copy()
-        if user_input is None and (uuid := suggested.pop(CONF_EXTERNAL, None)) and (
-            entity_id := er.async_resolve_entity_id(er.async_get(self.hass), uuid)
-        ):
-            suggested[CONF_EXTERNAL] = entity_id
-        if user_input is None and (contacts := suggested.get(CONF_CONTACTS)):
+        if user_input is None:
             registry = er.async_get(self.hass)
-            suggested[CONF_CONTACTS] = [entity_id for uuid in contacts if (entity_id := er.async_resolve_entity_id(registry, uuid))]
+            # The picker displays live entity IDs by name and unresolved UUIDs as unknown.
+            if ref := suggested.get(CONF_EXTERNAL):
+                suggested[CONF_EXTERNAL] = er.async_resolve_entity_id(registry, ref) or ref
+            if contacts := suggested.get(CONF_CONTACTS):
+                suggested[CONF_CONTACTS] = [er.async_resolve_entity_id(registry, ref) or ref for ref in contacts]
         return self.async_show_form(step_id="init", data_schema=self.add_suggested_values_to_schema(schema(), suggested), errors=errors)

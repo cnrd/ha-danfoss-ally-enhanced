@@ -469,6 +469,77 @@ async def test_window_options_require_physical_contacts(instance):
     instance.command.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True])
+async def test_options_preserve_missing_sensor_references_until_edited(instance, replace):
+    hass = instance.hass
+    registry = er.async_get(hass)
+    _, source, register = add_source(instance, "fixture", "0x0011223344556677")
+    contact = register("binary_sensor", "contact_a", device_class="door")
+    other = register("binary_sensor", "contact_b", device_class="window")
+    external = register("sensor", "room")
+    hass.states.async_set(external.entity_id, "21", {"device_class": "temperature"})
+    switch = register("switch", "switch_window_open_external")
+    hass.states.async_set(switch.entity_id, "on")
+    for item in (contact, other):
+        hass.states.async_set(item.entity_id, "off")
+    entry = (await flow(hass, source, coordinate_windows=True, window_contacts=[contact.entity_id, other.entity_id],
+                        forward_external_temperature=True, external_sensor=external.entity_id))["result"]
+
+    async def form_values():
+        form = await hass.config_entries.options.async_init(entry.entry_id)
+        values = {key.schema: key.description["suggested_value"] for key in form["data_schema"].schema if key.description}
+        return form, values
+
+    contact = registry.async_update_entity(contact.entity_id, new_entity_id="binary_sensor.renamed_door")
+    external = registry.async_update_entity(external.entity_id, new_entity_id="sensor.renamed_room")
+    hass.states.async_set(contact.entity_id, "unavailable")
+    hass.states.async_set(external.entity_id, "unavailable")
+    form, values = await form_values()
+    assert values["window_contacts"] == [contact.entity_id, other.entity_id]
+    assert values["external_sensor"] == external.entity_id
+    result = await hass.config_entries.options.async_configure(form["flow_id"], {**values, "valve_position": True})
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+
+    registry.async_remove(contact.entity_id)
+    registry.async_remove(external.entity_id)
+    await hass.async_block_till_done()
+    form, values = await form_values()
+    assert values["window_contacts"] == [contact.id, other.entity_id]
+    assert values["external_sensor"] == external.id
+    unknown = "0" * 32
+    rejected = await hass.config_entries.options.async_configure(form["flow_id"], {
+        **values, "external_sensor": unknown, "window_contacts": [unknown],
+    })
+    assert rejected["errors"] == {"external_sensor": "invalid_sensor", "window_contacts": "invalid_contact"}
+    result = await hass.config_entries.options.async_configure(form["flow_id"], {**values, "valve_position": False})
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options["window_contacts"] == [contact.id, other.id]
+    assert entry.options["external_sensor"] == external.id
+    assert entry.options["forward_external_temperature"] is True
+    assert entry.runtime_data.window.diagnostics()["reason"] == "contacts_indeterminate"
+    instance.command.assert_not_awaited()
+
+    form, values = await form_values()
+    values["window_contacts"] = [other.entity_id]
+    if replace:
+        new_contact = register("binary_sensor", "new_door", device_class="door")
+        new_external = register("sensor", "new_room", device_class="temperature")
+        values["window_contacts"].append(new_contact.entity_id)
+        values["external_sensor"] = new_external.entity_id
+    else:
+        values.pop("external_sensor")
+        values["forward_external_temperature"] = False
+    result = await hass.config_entries.options.async_configure(form["flow_id"], values)
+    assert result["type"] == FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options["window_contacts"] == ([other.id, new_contact.id] if replace else [other.id])
+    assert entry.options.get("external_sensor") == (new_external.id if replace else None)
+    instance.command.assert_not_awaited()
+
+
 async def add_forwarding(instance, mode="off", *, name="test_trv", ieee="0x0011223344556677", sensor=None, enabled=True):
     hass = instance.hass
     _, source, register = add_source(instance, name, ieee)
