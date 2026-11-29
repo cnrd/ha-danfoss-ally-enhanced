@@ -24,6 +24,7 @@ from homeassistant.components.config.config_entries import (
 from homeassistant.components.mqtt import entity as mqtt_entity
 from homeassistant.components.mqtt.climate import MqttClimate
 from homeassistant.components.mqtt.number import MqttNumber
+from homeassistant.components.mqtt.switch import MqttSwitch
 from homeassistant.components.number.services import _async_set_value
 from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, EntityCategory
@@ -48,6 +49,7 @@ from custom_components.danfoss_ally_enhanced.forwarding import (
     centidegrees,
 )
 from custom_components.danfoss_ally_enhanced.protocol import number
+from custom_components.danfoss_ally_enhanced.window import WindowCoordinator
 
 ATTRS = {
     "temperature": 20, "current_temperature": 19.4, "temperature_unit": "°C",
@@ -76,7 +78,7 @@ async def instance(tmp_path, monkeypatch, unused_tcp_port):
     native_call = type(hass.services).async_call
 
     async def route(registry, domain, service, data=None, **kwargs):
-        if (domain, service) == ("number", "set_value") or (
+        if (domain, service) in {("number", "set_value"), ("switch", "turn_on"), ("switch", "turn_off")} or (
             domain == "climate" and service in {"set_temperature", "set_hvac_mode"}
             and (data or {}).get("entity_id") in native_climates
         ):
@@ -170,7 +172,301 @@ def forwarding_clock(monkeypatch):
     clock.advance = advance
     monkeypatch.setattr(ExternalTemperature, "_now", lambda _: clock.now)
     monkeypatch.setattr(ExternalTemperature, "_call_at", schedule)
+    monkeypatch.setattr(WindowCoordinator, "_now", lambda _: clock.now)
+    monkeypatch.setattr(WindowCoordinator, "_call_at", schedule)
     return clock
+
+
+async def window_setup(instance, *, contacts=None, native="off", name="fixture", ieee="0x0011223344556677",
+                       **options):
+    hass = instance.hass
+    _, source, register = add_source(instance, name, ieee)
+    if contacts is None:
+        contacts = [register("binary_sensor", "contact", device_class="window").entity_id]
+        hass.states.async_set(contacts[0], "off")
+    switch = register("switch", "switch_window_open_external")
+    hass.states.async_set(switch.entity_id, native)
+    entry = (await flow(hass, source, window_contacts=contacts, **options))["result"]
+    return entry, source, switch, contacts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("left", ["on", "off", "unknown", "unavailable", None])
+@pytest.mark.parametrize("right", ["on", "off", "unknown", "unavailable", None])
+async def test_window_contact_matrix(instance, forwarding_clock, left, right):
+    hass = instance.hass
+    _, _, register = add_source(instance, "contacts", "0x0011223344556611")
+    contacts = [register("binary_sensor", key, device_class="door").entity_id for key in ("a", "b")]
+    for entity_id, value in zip(contacts, (left, right)):
+        if value is not None:
+            hass.states.async_set(entity_id, value)
+    desired = "on" if "on" in (left, right) else "off" if left == right == "off" else None
+    entry, _, switch, _ = await window_setup(
+        instance, contacts=contacts, native="off" if desired == "on" else "on", coordinate_windows=True,
+        window_open_delay=0, window_close_delay=0,
+    )
+    snap = entry.runtime_data.window.diagnostics()
+    assert snap["desired_external_state"] == desired
+    assert snap["open_contacts"] == (left, right).count("on")
+    assert snap["closed_contacts"] == (left, right).count("off")
+    assert snap["unknown_contacts"] == 2 - snap["open_contacts"] - snap["closed_contacts"]
+    if desired is None:
+        assert snap["reason"] == "contacts_indeterminate"
+        instance.command.assert_not_awaited()
+    else:
+        instance.command.assert_awaited_once_with(
+            "switch", "turn_on" if desired == "on" else "turn_off", {"entity_id": switch.entity_id}, blocking=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_window_delays_shared_contacts_and_reload(instance, forwarding_clock):
+    hass = instance.hass
+    _, _, register = add_source(instance, "contacts", "0x0011223344556611")
+    a, b = [register("binary_sensor", key, device_class="door").entity_id for key in ("a", "b")]
+    hass.states.async_set(a, "off")
+    hass.states.async_set(b, "off")
+    entry, _, switch, _ = await window_setup(instance, contacts=[a, b], coordinate_windows=True, window_close_delay=60)
+    second, _, other, _ = await window_setup(instance, contacts=[a, b], name="second", ieee="0x0011223344556688",
+                                            coordinate_windows=True, window_open_delay=60)
+    disabled, _, _, _ = await window_setup(instance, contacts=[a], name="disabled", ieee="0x0011223344556699")
+    assert (await async_get_config_entry_diagnostics(hass, disabled))["window_coordination"]["status"] == "disabled"
+
+    async def state(entity, value):
+        hass.states.async_set(entity, value)
+        await hass.async_block_till_done()
+
+    await state(a, "on")
+    forwarding_clock.advance(0.25)
+    await state(a, "off")
+    forwarding_clock.advance(1)
+    instance.command.assert_not_awaited()
+    await state(a, "on")
+    forwarding_clock.advance(1.25)
+    await state(b, "on")
+    await state(a, "off")
+    forwarding_clock.advance(1.5)
+    await hass.async_block_till_done()
+    instance.command.assert_awaited_once_with("switch", "turn_on", {"entity_id": switch.entity_id}, blocking=True)
+    await state(switch.entity_id, "on")
+    assert await hass.config_entries.async_reload(second.entry_id)
+    forwarding_clock.advance(2)
+    await hass.async_block_till_done()
+    assert instance.command.await_count == 1
+    forwarding_clock.advance(2.5)
+    await hass.async_block_till_done()
+    assert instance.command.await_args.args[2] == {"entity_id": other.entity_id}
+    await state(b, "off")
+    await state(a, "unavailable")
+    forwarding_clock.advance(5)
+    await hass.async_block_till_done()
+    assert instance.command.await_count == 2
+    await state(a, "off")
+    await hass.config_entries.async_remove(entry.entry_id)
+    forwarding_clock.advance(7)
+    await hass.async_block_till_done()
+    assert instance.command.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_window_bounded_retry_and_correction(instance, forwarding_clock):
+    hass = instance.hass
+    entry, _, switch, (contact,) = await window_setup(instance, coordinate_windows=True, window_open_delay=0)
+    window = entry.runtime_data.window
+    instance.command.side_effect = HomeAssistantError("mock failure")
+    hass.states.async_set(contact, "on")
+    await hass.async_block_till_done()
+    assert instance.command.await_count == 1
+    assert window.diagnostics()["pending_transition"] == "retry"
+    forwarding_clock.advance(0.5)
+    await hass.async_block_till_done()
+    assert instance.command.await_count == 2
+    assert window.diagnostics()["retry_used"]
+    forwarding_clock.advance(5)
+    hass.states.async_set(switch.entity_id, "off", {"unrelated": True})
+    await hass.async_block_till_done()
+    assert instance.command.await_count == 2
+    instance.command.side_effect = None
+    instance.connection[0](False)
+    instance.connection[0](True)
+    await hass.async_block_till_done()
+    assert instance.command.await_count == 3
+    assert window.diagnostics()["pending_transition"] == "awaiting_switch_report"
+    forwarding_clock.advance(11)
+    await hass.async_block_till_done()
+    assert window.diagnostics()["reason"] == "switch_state_mismatch"
+    assert instance.command.await_count == 3
+    for expected in (4, 4):
+        hass.states.async_set(switch.entity_id, "on")
+        await hass.async_block_till_done()
+        hass.states.async_set(switch.entity_id, "off")
+        await hass.async_block_till_done()
+        assert instance.command.await_count == expected
+    assert window.diagnostics()["correction_used"]
+
+
+@pytest.mark.asyncio
+async def test_window_native_transport_and_independence(instance, forwarding_clock, monkeypatch):
+    hass = instance.hass
+    _, source, register = add_source(instance, "fixture", "0x0011223344556677")
+    _, _, contact_registry = add_source(instance, "contacts", "0x0011223344556611")
+    contact = contact_registry("binary_sensor", "contact", device_class="window")
+    switch = register("switch", "switch_window_open_external")
+    internal = register("sensor", "window_open_internal")
+    sensor = register("sensor", "room", device_class="temperature").entity_id
+    native_number(hass, register, "external_measured_room_sensor", "2144")
+    hass.states.async_set(register("switch", "switch_radiator_covered").entity_id, "on")
+    for entity_id, value in ((contact.entity_id, "off"), (switch.entity_id, "off"), (internal.entity_id, "closed")):
+        hass.states.async_set(entity_id, value)
+    entry = (await flow(hass, source, diagnostics=True, external_sensor=sensor, forward_external_temperature=True,
+                        coordinate_windows=True, window_contacts=[contact.entity_id], window_open_delay=0,
+                        window_close_delay=0))["result"]
+    climate = entities(hass, entry)["climate"].entity_id
+    diag = entities(hass, entry)["window_open"].entity_id
+    topic = "zigbee2mqtt/fixture/set/window_open_external"
+    entity = MqttSwitch(hass, MqttSwitch.config_schema()({
+        "unique_id": switch.unique_id, "command_topic": topic, "state_topic": "zigbee2mqtt/fixture",
+        "payload_on": "true", "payload_off": "false",
+    }), instance.mqtt_entry, None)
+    entity.entity_id = switch.entity_id
+    send = AsyncMock()
+    monkeypatch.setattr(mqtt_entity, "async_publish", send)
+    monkeypatch.setattr(mqtt_entity, "log_message", Mock())
+
+    async def handler(domain, service, data, **kwargs):
+        if domain == "switch":
+            assert data == {"entity_id": switch.entity_id}
+            assert kwargs["blocking"]
+            await (entity.async_turn_on if service == "turn_on" else entity.async_turn_off)()
+
+    instance.command.side_effect = handler
+    await room_report(hass, sensor, 21.44)
+    stamp = hass.states.get(climate).last_reported
+    hass.states.async_set(contact.entity_id, "on")
+    await hass.async_block_till_done()
+    assert hass.states.get(climate).last_reported == stamp
+    assert hass.states.get(diag).state == "off"
+    hass.states.async_set(switch.entity_id, "on")
+    await hass.async_block_till_done()
+    assert hass.states.get(diag).state == "on"
+    assert "heating_blocked_by" not in hass.states.get(climate).attributes
+    snapshot = await async_get_config_entry_diagnostics(hass, entry)
+    assert snapshot["window_coordination"]["reported_internal_status"] == "closed"
+    assert snapshot["window_coordination"]["physical_suspension_confirmed"] is False
+    assert all(s not in json.dumps(snapshot) for s in (contact.entity_id, switch.entity_id, source.entity_id, topic))
+    assert send.await_count == 1
+    forwarding_clock.advance(15)
+    await room_report(hass, sensor, 21.44)
+    forwarding_clock.advance(30)
+    await hass.async_block_till_done()
+    assert [c.args[2]["value"] for c in instance.command.await_args_list if c.args[0] == "number"] == [2144, 2144]
+    hass.states.async_set(internal.entity_id, "external_open")
+    hass.states.async_set(contact.entity_id, "off")
+    await hass.async_block_till_done()
+    assert hass.states.get(climate).attributes["heating_blocked_by"] == "window"
+    assert [(c.args[1], c.args[2], c.args[3:5]) for c in send.await_args_list] == [
+        (topic, "true", (0, False)), (topic, "false", (0, False)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_window_rebind_and_unload_inflight(instance, forwarding_clock):
+    hass = instance.hass
+    registry = er.async_get(hass)
+    entry, source, switch, (contact,) = await window_setup(instance, coordinate_windows=True, window_open_delay=0)
+    renamed = registry.async_update_entity(contact, new_entity_id="binary_sensor.renamed_contact")
+    switch = registry.async_update_entity(switch.entity_id, new_entity_id="switch.renamed_external_window")
+    hass.states.async_set(source.entity_id, "unavailable")
+    hass.states.async_set(renamed.entity_id, "on")
+    hass.states.async_set(switch.entity_id, "unavailable")
+    await hass.async_block_till_done()
+    assert entry.runtime_data.window.diagnostics()["reason"] == "native_climate_unavailable"
+    hass.states.async_set(source.entity_id, "heat", ATTRS)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.window.diagnostics()["reason"] == "external_unavailable"
+    instance.command.assert_not_awaited()
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def pending(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    instance.command.side_effect = pending
+    hass.states.async_set(switch.entity_id, "off")
+    await asyncio.wait_for(started.wait(), 3)
+    hass.states.async_set(switch.entity_id, "on")
+    hass.states.async_set(switch.entity_id, "off")
+    await asyncio.sleep(0)
+    assert instance.command.await_count == 1
+    await hass.config_entries.async_remove(entry.entry_id)
+    await asyncio.wait_for(cancelled.wait(), 3)
+    assert all(t.cancelled for t in forwarding_clock.timers)
+    instance.command.assert_awaited_once_with("switch", "turn_on", {"entity_id": switch.entity_id}, blocking=True)
+
+
+@pytest.mark.asyncio
+async def test_window_registry_loss_and_recreation(instance, forwarding_clock):
+    hass = instance.hass
+    registry = er.async_get(hass)
+    entry, _, switch, (contact_id,) = await window_setup(instance, coordinate_windows=True)
+    coordinator = entry.runtime_data.window
+    contact = registry.async_get(contact_id)
+    assert entry.options["window_contacts"] == [contact.id]
+
+    hass.states.async_set(contact_id, "on")
+    await hass.async_block_till_done()
+    assert coordinator.diagnostics()["remaining_delay_seconds"] == 30
+    registry.async_remove(contact_id)
+    await hass.async_block_till_done()
+    assert coordinator.diagnostics()["reason"] == "contacts_indeterminate"
+    assert coordinator.diagnostics()["pending_transition"] is None
+    instance.command.assert_not_awaited()
+
+    recovered = registry.async_get_or_create(
+        "binary_sensor", "mqtt", contact.unique_id, device_id=contact.device_id,
+        config_entry=instance.mqtt_entry, original_device_class="window",
+    )
+    assert recovered.id == contact.id
+    registry.async_update_entity(switch.entity_id, disabled_by=er.RegistryEntryDisabler.USER)
+    hass.states.async_set(recovered.entity_id, "on")
+    await hass.async_block_till_done()
+    assert coordinator.diagnostics()["reason"] == "external_disabled"
+    registry.async_remove(switch.entity_id)
+    await hass.async_block_till_done()
+    assert coordinator.diagnostics()["reason"] == "external_missing"
+    restored = registry.async_get_or_create(
+        "switch", "mqtt", switch.unique_id, device_id=switch.device_id, config_entry=instance.mqtt_entry,
+    )
+    registry.async_update_entity(restored.entity_id, disabled_by=None)
+    hass.states.async_set(restored.entity_id, "off")
+    await hass.async_block_till_done()
+    forwarding_clock.advance(0.5)
+    await hass.async_block_till_done()
+    instance.command.assert_awaited_once_with("switch", "turn_on", {"entity_id": restored.entity_id}, blocking=True)
+
+
+@pytest.mark.asyncio
+async def test_window_options_require_physical_contacts(instance):
+    hass = instance.hass
+    entry, source, _, (contact,) = await window_setup(instance)
+    options = await hass.config_entries.options.async_init(entry.entry_id)
+    options = await hass.config_entries.options.async_configure(options["flow_id"], {"coordinate_windows": True})
+    assert options["errors"] == {"window_contacts": "coordination_requires_contacts"}
+    options = await hass.config_entries.options.async_configure(options["flow_id"], {
+        "coordinate_windows": True, "window_contacts": [source.entity_id],
+    })
+    assert options["errors"] == {"window_contacts": "invalid_contact"}
+    options = await hass.config_entries.options.async_configure(options["flow_id"], {
+        "coordinate_windows": True, "window_contacts": [contact], "window_open_delay": 0, "window_close_delay": 30,
+    })
+    assert options["type"] == FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.options["window_contacts"] == [er.async_get(hass).async_get(contact).id]
+    assert entry.runtime_data.window.delays == {"on": 0, "off": 30}
+    instance.command.assert_not_awaited()
 
 
 async def add_forwarding(instance, mode="off", *, name="test_trv", ieee="0x0011223344556677", sensor=None, enabled=True):

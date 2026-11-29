@@ -101,6 +101,20 @@ Missing or stale measurements, missing prerequisites, and offline devices suspen
 
 Home Assistant's **Download diagnostics** returns a redacted snapshot with forwarding status, measurement age, the last native command attempt and successful submission, and the next evaluation. It adds no entities, climate attributes, or persistent storage.
 
+## Window and door coordination (v0.3)
+
+Enable **Window and door coordination** for each thermostat you want to manage. It is off by default, including on upgrade. Select one or more registered physical contact sensors and set opening and closing delays (both default to **30 seconds**; zero is supported). Thermostats can share contacts and keep independent delays. Renaming a registered contact is supported; reselect a replacement if it has a different registry identity.
+
+- **Any known open** requests native suspension. **All known closed** releases it. If none is open and any contact is missing, unknown, or unavailable, the coordinator cancels the pending transition and leaves the native request unchanged, even if it is already asserted.
+- Startup, reload, and communication recovery reconcile the current states with a fresh delay. Changes that leave the aggregate unchanged do not restart it. The coordinator uses the existing native Zigbee2MQTT external-window switch and sends nothing while it, the native climate, or MQTT is unavailable. If the switch already matches, there is no write.
+- For a stable request, the coordinator allows one delayed correction after a previously matching switch diverges, and one retry after a service error. The retry waits at least 30 seconds and respects a longer configured transition delay. Identical reports do not renew these budgets. After a successful submission, a six-minute response deadline only marks an unanswered request as a mismatch; it never triggers a write. There is no polling, periodic reassertion, or automatic expiry.
+
+Contact state, external request, reported switch state, and native internal suspension are distinct. Successful HA service submission or a switch echo does not confirm physical suspension. `heating_blocked_by` still uses the thermostat's internal report, and the existing window diagnostic keeps its previous semantics. The coordinator does not change the native feature flag, cover mode, setpoint, or HVAC mode. External temperature forwarding and SAT's whole-house ventilation are independent. Redacted on-demand diagnostics show contact counts, both native reports, the pending action, and the retry/correction state without adding entities or recorder entries.
+
+**Migration:** Disable the old writer before enabling coordination, then verify the contacts and native request. If a legacy automation writes to multiple thermostats, hand them off together or remove the migrating target from the legacy writer first. **Rollback:** Disable coordination before re-enabling the old writer. Disabling, unloading, or removing the coordinator does not clear an asserted request. Verify the switch during handoff; an edge-triggered automation may not correct it until a contact changes. Never run two writers for the same valve.
+
+**Hardware validation (separate approval):** In both covered and exposed modes, record contact state, external request, internal status, PI demand, running state, `heat_required`, physical valve evidence, setpoint, external temperature, and Zigbee delivery and subsequent reports. Test opening even if internal status does not change, closing, a prolonged opening, thermostat reset, manual and scheduled setpoint changes, and active adaptation. Do not infer actual suspension from a successful command alone. Validate both modes before migration.
+
 ## Verification
 
 ### Zigbee2MQTT compatibility
@@ -112,7 +126,7 @@ Home Assistant's **Download diagnostics** returns a redacted snapshot with forwa
 
 [Danfoss eTRV Feature Catalogue](https://assets.danfoss.com/documents/latest/602270/AU417130778872en-000201.pdf) §2.7 says `auto_system` goes into Boiler Mode for 48 hours after receiving `HeatAvailable=False`; `boiler_heating` forces that mode, and `default_heating` forces normal regulation. Boiler Mode cuts off the TRV heat request above room setpoint with documented −0.5 K hysteresis; covered mode uses the external measured room temperature. Normal PID behaviour can request heat near or above setpoint to prevent cooling. `heat_required` is a native request for warm water; `heat_available` is a gateway input, not independently measured boiler availability. The adapter does not use either signal to control heating.
 
-**v0.4 roadmap:** investigate seasonal forwarding suspension so a summer/winter automation can communicate heating availability once. Evaluate native `heat_available` only after verifying its effects on regulation, heat requests, and Boiler Mode. No mechanism is committed to yet.
+**v0.4 roadmap:** investigate seasonal suppression of unnecessary external temperature and window coordination writes, so a summer/winter automation can communicate heating availability once. Evaluate native `heat_available` only after verifying its effects on regulation, heat requests, and Boiler Mode. No seasonal gate is implemented in v0.3.
 
 ### Planned hardware validation (separate approval)
 

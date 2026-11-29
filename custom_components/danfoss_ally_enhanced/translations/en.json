@@ -9,12 +9,17 @@
           "source": "Original climate entity",
           "external_sensor": "External room temperature sensor",
           "forward_external_temperature": "Forward external room temperature to thermostat",
+          "coordinate_windows": "Enable window and door coordination",
+          "window_contacts": "Window and door contact sensors",
+          "window_open_delay": "Opening delay",
+          "window_close_delay": "Closing delay",
           "strategy": "Setpoint command strategy",
           "valve_position": "Expose reported valve demand",
           "report_heating_block": "Report native heating blocks",
           "diagnostics": "Enable window and valve diagnostics"
         },
         "data_description": {
+          "coordinate_windows": "Disable any other automation writing the thermostat's external window switch before enabling.",
           "forward_external_temperature": "Disable any existing external-temperature forwarding automation for this thermostat before enabling this option.",
           "valve_position": "Opt in only if your heating controller should consider reported demand.",
           "report_heating_block": "Report confirmed window suspension and active mounting mode to heating controllers."
@@ -24,7 +29,10 @@
     "error": {
       "invalid_source": "Select a registered Danfoss Ally climate from Zigbee2MQTT.",
       "invalid_sensor": "Select a registered, enabled temperature sensor.",
-      "forwarding_requires_sensor": "Select an external room temperature sensor to enable forwarding."
+      "forwarding_requires_sensor": "Select an external room temperature sensor to enable forwarding.",
+      "coordination_requires_contacts": "Select at least one contact sensor to enable window coordination.",
+      "invalid_contact": "Select registered, enabled physical contact sensors, not thermostat diagnostics.",
+      "invalid_window_delay": "Enter a whole number of seconds from 0 to 3600."
     },
     "abort": {
       "already_configured": "This physical thermostat is already configured.",
@@ -39,12 +47,17 @@
         "data": {
           "external_sensor": "External room temperature sensor",
           "forward_external_temperature": "Forward external room temperature to thermostat",
+          "coordinate_windows": "Enable window and door coordination",
+          "window_contacts": "Window and door contact sensors",
+          "window_open_delay": "Opening delay",
+          "window_close_delay": "Closing delay",
           "strategy": "Setpoint command strategy",
           "valve_position": "Expose reported valve demand",
           "report_heating_block": "Report native heating blocks",
           "diagnostics": "Enable window and valve diagnostics"
         },
         "data_description": {
+          "coordinate_windows": "Disable any other automation writing the thermostat's external window switch before enabling.",
           "forward_external_temperature": "Disable any existing external-temperature forwarding automation for this thermostat before enabling this option.",
           "report_heating_block": "Report confirmed window suspension and active mounting mode to heating controllers."
         }
@@ -52,7 +65,10 @@
     },
     "error": {
       "invalid_sensor": "Select a registered, enabled temperature sensor.",
-      "forwarding_requires_sensor": "Select an external room temperature sensor to enable forwarding."
+      "forwarding_requires_sensor": "Select an external room temperature sensor to enable forwarding.",
+      "coordination_requires_contacts": "Select at least one contact sensor to enable window coordination.",
+      "invalid_contact": "Select registered, enabled physical contact sensors, not thermostat diagnostics.",
+      "invalid_window_delay": "Enter a whole number of seconds from 0 to 3600."
     }
   },
   "selector": {

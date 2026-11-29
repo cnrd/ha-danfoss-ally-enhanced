@@ -11,21 +11,29 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlowWithReload,
 )
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 
 from .const import (
     AUTOMATIC,
+    CONF_CLOSE_DELAY,
+    CONF_CONTACTS,
     CONF_DIAGNOSTICS,
     CONF_EXTERNAL,
     CONF_FORWARD,
     CONF_HEATING_BLOCK,
+    CONF_OPEN_DELAY,
     CONF_SOURCE,
     CONF_STRATEGY,
     CONF_VALVE,
+    CONF_WINDOW,
+    CONTACT_CLASSES,
+    DEFAULT_WINDOW_DELAY,
     DOMAIN,
     MANUAL,
+    MAX_WINDOW_DELAY,
     SCHEDULED,
 )
 from .runtime import ally_source
@@ -43,6 +51,17 @@ def schema(sources: list[str] | None = None) -> probatio.Schema:
             selector.EntitySelectorConfig(filter=[selector.EntityFilterSelectorConfig(domain="sensor", device_class="temperature")])
         ),
         probatio.Required(CONF_FORWARD, default=False): selector.BooleanSelector(),
+        probatio.Required(CONF_WINDOW, default=False): selector.BooleanSelector(),
+        probatio.Optional(CONF_CONTACTS): selector.EntitySelector(selector.EntitySelectorConfig(
+            multiple=True, filter=[selector.EntityFilterSelectorConfig(
+                domain=Platform.BINARY_SENSOR, device_class=sorted(CONTACT_CLASSES),
+            )],
+        )),
+        **{
+            probatio.Required(key, default=DEFAULT_WINDOW_DELAY): selector.NumberSelector(
+                selector.NumberSelectorConfig(min=0, max=MAX_WINDOW_DELAY, step=1, unit_of_measurement="s", mode=selector.NumberSelectorMode.BOX),
+            ) for key in (CONF_OPEN_DELAY, CONF_CLOSE_DELAY)
+        },
         probatio.Required(CONF_STRATEGY, default=AUTOMATIC): selector.SelectSelector(
             selector.SelectSelectorConfig(options=[AUTOMATIC, SCHEDULED, MANUAL], translation_key="strategy")
         ),
@@ -58,7 +77,7 @@ def validate_options(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict[st
     """Validate optional fields and store sensor UUID instead of its name."""
     options = {
         key: data[key]
-        for key in (CONF_STRATEGY, CONF_VALVE, CONF_HEATING_BLOCK, CONF_DIAGNOSTICS, CONF_FORWARD)
+        for key in (CONF_STRATEGY, CONF_VALVE, CONF_HEATING_BLOCK, CONF_DIAGNOSTICS, CONF_FORWARD, CONF_WINDOW)
         if key in data
     }
     errors = {}
@@ -76,6 +95,32 @@ def validate_options(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict[st
             options[CONF_EXTERNAL] = item.id
     if data.get(CONF_FORWARD) and not data.get(CONF_EXTERNAL):
         errors[CONF_EXTERNAL] = "forwarding_requires_sensor"
+    registry = er.async_get(hass)
+    contacts = []
+    for ref in data.get(CONF_CONTACTS) or []:
+        item = registry.async_get(ref)
+        state = hass.states.get(item.entity_id) if item else None
+        device_class = ((item.device_class or item.original_device_class) if item else None) or (
+            state.attributes.get("device_class") if state else None
+        )
+        if (not item or item.disabled or item.domain != Platform.BINARY_SENSOR
+            or device_class not in CONTACT_CLASSES or item.platform == DOMAIN):
+            errors[CONF_CONTACTS] = "invalid_contact"
+            break
+        if item.id not in contacts:
+            contacts.append(item.id)
+    if contacts:
+        options[CONF_CONTACTS] = contacts
+    elif data.get(CONF_WINDOW):
+        errors.setdefault(CONF_CONTACTS, "coordination_requires_contacts")
+    for key in (CONF_OPEN_DELAY, CONF_CLOSE_DELAY):
+        if key in data:
+            value = data[key]
+            if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and 0 <= value <= MAX_WINDOW_DELAY and value == int(value)):
+                options[key] = int(value)
+            else:
+                errors[key] = "invalid_window_delay"
     return options, errors
 
 
@@ -122,8 +167,11 @@ class AllyOptionsFlow(OptionsFlowWithReload):
             if not errors:
                 return self.async_create_entry(data=options)
         suggested = dict(self.config_entry.options) if user_input is None else user_input.copy()
-        if (uuid := suggested.pop(CONF_EXTERNAL, None)) and (
+        if user_input is None and (uuid := suggested.pop(CONF_EXTERNAL, None)) and (
             entity_id := er.async_resolve_entity_id(er.async_get(self.hass), uuid)
         ):
             suggested[CONF_EXTERNAL] = entity_id
+        if user_input is None and (contacts := suggested.get(CONF_CONTACTS)):
+            registry = er.async_get(self.hass)
+            suggested[CONF_CONTACTS] = [entity_id for uuid in contacts if (entity_id := er.async_resolve_entity_id(registry, uuid))]
         return self.async_show_form(step_id="init", data_schema=self.add_suggested_values_to_schema(schema(), suggested), errors=errors)

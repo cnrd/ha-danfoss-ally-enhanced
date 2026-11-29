@@ -18,9 +18,19 @@ from homeassistant.helpers.event import (
     async_track_state_report_event,
 )
 
-from .const import CONF_EXTERNAL, CONF_FORWARD, CONF_SOURCE
+from .const import (
+    CONF_CLOSE_DELAY,
+    CONF_CONTACTS,
+    CONF_EXTERNAL,
+    CONF_FORWARD,
+    CONF_OPEN_DELAY,
+    CONF_SOURCE,
+    CONF_WINDOW,
+    DEFAULT_WINDOW_DELAY,
+)
 from .forwarding import ExternalTemperature
 from .protocol import CLIMATE_UID, number
+from .window import WindowCoordinator
 
 RELATED = {
     "demand": ("sensor", "pi_heating_demand"),
@@ -87,6 +97,14 @@ class Thermostat:
             ExternalTemperature(hass, entry, self._forwarding_prerequisites)
             if entry.options.get(CONF_FORWARD) else None
         )
+        self.window = (
+            WindowCoordinator(
+                hass, entry, entry.options.get(CONF_CONTACTS, []),
+                entry.options.get(CONF_OPEN_DELAY, DEFAULT_WINDOW_DELAY),
+                entry.options.get(CONF_CLOSE_DELAY, DEFAULT_WINDOW_DELAY),
+                self._window_prerequisites, lambda: self.text("internal"),
+            ) if entry.options.get(CONF_WINDOW) else None
+        )
 
     @callback
     def start(self) -> None:
@@ -97,12 +115,17 @@ class Thermostat:
         self._stop.append(mqtt.async_subscribe_connection_status(self.hass, self._connection))
         if self.forwarder:
             self.forwarder.reconcile()
+        if self.window:
+            self.window.bind()
+            self.window.reconcile()
 
     @callback
     def close(self) -> None:
         """Stop all runtime subscriptions."""
         if self.forwarder:
             self.forwarder.close()
+        if self.window:
+            self.window.close()
         for unsubscribe in self._stop:
             unsubscribe()
         self._stop.clear()
@@ -130,6 +153,8 @@ class Thermostat:
         self._notify()
         if self.forwarder:
             self.forwarder.reconcile()
+        if self.window:
+            self.window.reconcile()
 
     @callback
     def _registry_changed(self, event: Event) -> None:
@@ -146,6 +171,9 @@ class Thermostat:
             self._notify()
             if self.forwarder:
                 self.forwarder.reconcile()
+        if self.window:
+            self.window.bind()
+            self.window.reconcile()
 
     @callback
     def _bind_states(self) -> None:
@@ -214,6 +242,8 @@ class Thermostat:
             self._notify(source_report=is_source)
         if self.forwarder and (is_source or entity_id in (self.ids.get("cover"), self.ids.get("external_temperature"))):
             self.forwarder.reconcile()
+        if self.window and (is_source or entity_id == self.ids.get("external")):
+            self.window.reconcile()
 
     @property
     def connected(self) -> bool:
@@ -229,6 +259,19 @@ class Thermostat:
         if not (state := self.state(key)) or state.attributes.get(ATTR_RESTORED):
             return f"{key}_unavailable"
         return None
+
+    def _window_prerequisites(self) -> tuple[str | None, str | None, str | None]:
+        source = self.state(CONF_SOURCE)
+        reported = self.text("external")
+        if not self.connected:
+            reason = "mqtt_disconnected"
+        elif not source or source.attributes.get(ATTR_RESTORED):
+            reason = "native_climate_unavailable"
+        else:
+            reason = self.command_entity_issue("external") or (
+                "external_state_invalid" if reported not in ("on", "off") else None
+            )
+        return self.ids.get("external"), reported if reported in ("on", "off") else None, reason
 
     def _forwarding_prerequisites(self) -> tuple[str | None, str | None, str | None]:
         cover = self.state("cover")
