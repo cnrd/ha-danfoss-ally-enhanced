@@ -3,6 +3,7 @@
 DOMAIN = "danfoss_ally_enhanced"
 CONF_SOURCE = "source"
 CONF_EXTERNAL = "external_sensor"
+CONF_FORWARD = "forward_external_temperature"
 CONF_STRATEGY = "strategy"
 CONF_VALVE = "valve_position"
 CONF_HEATING_BLOCK = "report_heating_block"

@@ -25,7 +25,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AllyConfigEntry) -> bool
         raise ConfigEntryNotReady("Home Assistant MQTT is not ready")
     mqtt_entry = hass.config_entries.async_get_entry(source.config_entry_id or "")
     prefix = mqtt_entry.options.get("discovery_prefix", "homeassistant") if mqtt_entry else "homeassistant"
-    runtime = entry.runtime_data = Thermostat(hass, source, dict(entry.options))
+    runtime = entry.runtime_data = Thermostat(hass, source, entry)
     runtime.loaded_platforms = platforms(entry)
     entry.async_on_unload(runtime.close)
     await runtime.async_start(prefix)

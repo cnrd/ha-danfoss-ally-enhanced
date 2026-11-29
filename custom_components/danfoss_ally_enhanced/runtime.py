@@ -1,10 +1,15 @@
 """Shared subscriptions for one physical thermostat."""
 
 from collections.abc import Callable
-from typing import Any
 
 from homeassistant.components import mqtt
-from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN, Platform
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import (
+    ATTR_RESTORED,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    Platform,
+)
 from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device import async_entity_id_to_device
@@ -13,7 +18,8 @@ from homeassistant.helpers.event import (
     async_track_state_report_event,
 )
 
-from .const import CONF_EXTERNAL, CONF_SOURCE, CONF_TOPIC
+from .const import CONF_EXTERNAL, CONF_FORWARD, CONF_SOURCE, CONF_TOPIC
+from .forwarding import ExternalTemperature
 from .protocol import CLIMATE_UID, discovery_topic, number
 
 RELATED = {
@@ -53,7 +59,7 @@ class Thermostat:
     """Resolve stable registry references and keep discovery current."""
 
     def __init__(
-        self, hass: HomeAssistant, source: er.RegistryEntry, options: dict[str, Any]
+        self, hass: HomeAssistant, source: er.RegistryEntry, entry: ConfigEntry,
     ) -> None:
         self.hass = hass
         self.registry = er.async_get(hass)
@@ -64,8 +70,8 @@ class Thermostat:
         self.ieee = match[1]
         self.device_id = source.device_id
         self.device = async_entity_id_to_device(hass, source.id)
-        self.external_uuid = options.get(CONF_EXTERNAL)
-        self.override = options.get(CONF_TOPIC)
+        self.external_uuid = entry.options.get(CONF_EXTERNAL)
+        self.override = entry.options.get(CONF_TOPIC)
         self.loaded_platforms: list[Platform] = []
         self.ids: dict[str, str] = {}
         self._topics: dict[str, str] = {}
@@ -74,6 +80,10 @@ class Thermostat:
         self._untrack: Callable[[], None] | None = None
         self._untrack_report: Callable[[], None] | None = None
         self._mqtt_connected = False
+        self.forwarder = (
+            ExternalTemperature(hass, entry, self._forwarding_prerequisites)
+            if entry.options.get(CONF_FORWARD) else None
+        )
 
     @property
     def topic(self) -> str | None:
@@ -93,10 +103,14 @@ class Thermostat:
                 f"{discovery_prefix}/device/{self.ieee}/config",
             ):
                 self._stop.append(await mqtt.async_subscribe(self.hass, topic, self._discovery))
+        if self.forwarder:
+            self.forwarder.reconcile()
 
     @callback
     def close(self) -> None:
         """Stop all runtime subscriptions."""
+        if self.forwarder:
+            self.forwarder.close()
         for unsubscribe in self._stop:
             unsubscribe()
         self._stop.clear()
@@ -126,6 +140,8 @@ class Thermostat:
             # Do not send to a pre-disconnect name if it changed meanwhile.
             self._topics.clear()
         self._notify()
+        if self.forwarder:
+            self.forwarder.reconcile()
 
     @callback
     def _discovery(self, message: mqtt.ReceiveMessage) -> None:
@@ -133,6 +149,8 @@ class Thermostat:
             self._topics[message.topic] = topic
         else:
             self._topics.pop(message.topic, None)
+        if self.forwarder:
+            self.forwarder.reconcile()
 
     @callback
     def _registry_changed(self, event: Event) -> None:
@@ -146,6 +164,8 @@ class Thermostat:
         ):
             self._bind_states()
             self._notify()
+            if self.forwarder:
+                self.forwarder.reconcile()
 
     @callback
     def _bind_states(self) -> None:
@@ -156,7 +176,8 @@ class Thermostat:
                 and (key != CONF_SOURCE or item.device_id == self.device_id)
             ):
                 ids[key] = item.entity_id
-        for key, (domain, prop) in RELATED.items():
+        related = RELATED | {"cover": ("switch", "radiator_covered")} if self.forwarder else RELATED
+        for key, (domain, prop) in related.items():
             unique_id = f"{self.ieee}_{prop}_zigbee2mqtt"
             if (
                 (entity_id := self.registry.async_get_entity_id(domain, "mqtt", unique_id))
@@ -167,6 +188,8 @@ class Thermostat:
         if ids == self.ids:
             return
         self.ids = ids
+        if self.forwarder:
+            self.forwarder.bind(ids.get(CONF_EXTERNAL))
         if self._untrack:
             self._untrack()
             self._untrack = None
@@ -200,7 +223,31 @@ class Thermostat:
 
     @callback
     def _state_changed(self, event: Event) -> None:
-        self._notify(source_report=event.data["entity_id"] == self.ids.get(CONF_SOURCE))
+        entity_id = event.data["entity_id"]
+        is_source = entity_id == self.ids.get(CONF_SOURCE)
+        if entity_id != self.ids.get("cover"):
+            self._notify(source_report=is_source)
+        if self.forwarder and (is_source or entity_id == self.ids.get("cover")):
+            self.forwarder.reconcile()
+
+    def _forwarding_prerequisites(self) -> tuple[str | None, str | None, str | None]:
+        cover = self.state("cover")
+        mode = cover.state if cover and not cover.attributes.get(ATTR_RESTORED) and cover.state in ("on", "off") else None
+        topic = self.topic
+        source = self.state(CONF_SOURCE)
+        if not self._mqtt_connected or not mqtt.is_connected(self.hass):
+            reason = "mqtt_disconnected"
+        elif not source or source.attributes.get(ATTR_RESTORED):
+            # Zigbee2MQTT's native climate availability combines bridge and
+            # device availability when the latter is enabled on the bridge.
+            reason = "native_climate_unavailable"
+        elif not topic:
+            reason = "missing_or_ambiguous_topic"
+        elif mode is None:
+            reason = "unknown_cover_mode"
+        else:
+            reason = None
+        return topic, mode, reason
 
     def heating_block(self) -> str | None:
         """Return the highest-priority confirmed native heating block."""

@@ -8,6 +8,7 @@
         "data": {
           "source": "Original climate entity",
           "external_sensor": "External room temperature sensor",
+          "forward_external_temperature": "Forward external room temperature to thermostat",
           "strategy": "Setpoint command strategy",
           "valve_position": "Expose reported valve demand",
           "report_heating_block": "Report native heating blocks",
@@ -15,6 +16,7 @@
           "device_topic": "MQTT device topic override"
         },
         "data_description": {
+          "forward_external_temperature": "Disable any existing external-temperature forwarding automation for this thermostat before enabling this option.",
           "valve_position": "Opt in only if your heating controller should consider reported demand.",
           "report_heating_block": "Report confirmed window suspension and active mounting mode to heating controllers.",
           "device_topic": "Leave blank for discovery, or enter the full device topic without /set."
@@ -24,6 +26,7 @@
     "error": {
       "invalid_source": "Select a registered Danfoss Ally climate from Zigbee2MQTT.",
       "invalid_sensor": "Select a registered, enabled temperature sensor.",
+      "forwarding_requires_sensor": "Select an external room temperature sensor to enable forwarding.",
       "invalid_topic": "Enter a valid MQTT device topic without wildcards or the /set suffix."
     },
     "abort": {
@@ -38,6 +41,7 @@
         "title": "Adapter options",
         "data": {
           "external_sensor": "External room temperature sensor",
+          "forward_external_temperature": "Forward external room temperature to thermostat",
           "strategy": "Setpoint command strategy",
           "valve_position": "Expose reported valve demand",
           "report_heating_block": "Report native heating blocks",
@@ -45,6 +49,7 @@
           "device_topic": "MQTT device topic override"
         },
         "data_description": {
+          "forward_external_temperature": "Disable any existing external-temperature forwarding automation for this thermostat before enabling this option.",
           "report_heating_block": "Report confirmed window suspension and active mounting mode to heating controllers.",
           "device_topic": "Leave blank for discovery, or enter the full device topic without /set."
         }
@@ -52,6 +57,7 @@
     },
     "error": {
       "invalid_sensor": "Select a registered, enabled temperature sensor.",
+      "forwarding_requires_sensor": "Select an external room temperature sensor to enable forwarding.",
       "invalid_topic": "Enter a valid MQTT device topic without wildcards or the /set suffix."
     }
   },

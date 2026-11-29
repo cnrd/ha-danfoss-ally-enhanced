@@ -22,7 +22,7 @@ from homeassistant.components.config.config_entries import (
 )
 from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, EntityCategory
-from homeassistant.core import Context, HomeAssistant
+from homeassistant.core import Context, HomeAssistant, State
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import area_registry as ar
@@ -34,6 +34,13 @@ from custom_components.danfoss_ally_enhanced.const import (
     DOMAIN,
     MANUAL_COMMAND,
     SCHEDULED_COMMAND,
+)
+from custom_components.danfoss_ally_enhanced.diagnostics import (
+    async_get_config_entry_diagnostics,
+)
+from custom_components.danfoss_ally_enhanced.forwarding import (
+    ExternalTemperature,
+    centidegrees,
 )
 from custom_components.danfoss_ally_enhanced.protocol import number
 
@@ -131,6 +138,260 @@ def advertise(instance, source, ieee, device_topic):
 def entities(hass, entry):
     return {item.domain if item.domain == "climate" else item.translation_key: item
             for item in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)}
+
+
+@pytest.fixture
+def forwarding_clock(monkeypatch):
+    clock = SimpleNamespace(now=0, timers=[])
+
+    def schedule(_self, when, action):
+        timer = SimpleNamespace(when=when, action=action, cancelled=False)
+        timer.cancel = lambda: setattr(timer, "cancelled", True)
+        clock.timers.append(timer)
+        return timer
+
+    def advance(minutes):
+        clock.now = minutes * 60
+        while due := [t for t in clock.timers if not t.cancelled and t.when <= clock.now]:
+            timer = min(due, key=lambda t: t.when)
+            timer.cancel()
+            timer.action()
+
+    clock.advance = advance
+    monkeypatch.setattr(ExternalTemperature, "_now", lambda _: clock.now)
+    monkeypatch.setattr(ExternalTemperature, "_call_at", schedule)
+    return clock
+
+
+async def add_forwarding(instance, mode="off", *, name="test_trv", ieee="0x0011223344556677", sensor=None, enabled=True):
+    hass = instance.hass
+    _, source, register = add_source(instance, name, ieee)
+    cover = register("switch", "radiator_covered").entity_id
+    hass.states.async_set(cover, mode)
+    sensor = sensor or register("sensor", "room", device_class="temperature").entity_id
+    entry = (await flow(hass, source, external_sensor=sensor, forward_external_temperature=enabled,
+                        device_topic=f"mock/{name}"))["result"]
+    return entry, source.entity_id, sensor, cover
+
+
+async def room_report(hass, sensor, value, unit="°C", **attrs):
+    hass.states.async_set(sensor, str(value), {"unit_of_measurement": unit, **attrs})
+    await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "period"), [("off", 175), ("on", 30)])
+async def test_forwarding_refresh_and_stale_recovery(instance, forwarding_clock, mode, period):
+    hass = instance.hass
+    entry, _, sensor, _ = await add_forwarding(instance, mode)
+    climate = entities(hass, entry)["climate"].entity_id
+    stamp = hass.states.get(climate).last_reported
+    await room_report(hass, sensor, 21.4)
+    instance.publish.assert_awaited_once_with(hass, "mock/test_trv/set", '{"external_measured_room_sensor": 2140}', qos=0, retain=False)
+    for minute in range(10, period, 10):
+        forwarding_clock.advance(minute)
+        await room_report(hass, sensor, 21.4)
+    forwarding_clock.advance(period - 0.01)
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 1
+    forwarding_clock.advance(period)
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 2
+    assert entry.runtime_data.forwarder.last_publish_reason == "periodic refresh"
+    forwarding_clock.advance(period * 2 - 1)
+    await room_report(hass, sensor, 21.4, unrelated="metadata")
+    forwarding_clock.advance(period * 2)
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 2
+    # An identical report (including its attributes) recovers the stale reading.
+    await room_report(hass, sensor, 21.4, unrelated="metadata")
+    assert instance.publish.await_count == 3
+    assert hass.states.get(climate).last_reported == stamp
+
+
+@pytest.mark.asyncio
+async def test_forwarding_thresholds_and_deadlines(instance, forwarding_clock):
+    hass = instance.hass
+    entry, source, sensor, cover = await add_forwarding(instance, "on")
+    for value in (21, 21.04, 20.92, 21.09, 21.10):
+        await room_report(hass, sensor, value)
+    forwarding_clock.advance(4.99)
+    await room_report(hass, sensor, 21.49)
+    assert instance.publish.await_count == 1
+    forwarding_clock.advance(5)
+    # A report coinciding with the timer must not start a second publish.
+    await room_report(hass, sensor, 21.10)
+    assert instance.publish.await_count == 2
+    assert entry.runtime_data.forwarder.last_publish_reason == "normal change"
+    forwarding_clock.advance(6)
+    await room_report(hass, sensor, 21.59)
+    assert instance.publish.await_count == 2
+    await room_report(hass, sensor, 21.60)
+    assert instance.publish.await_count == 3
+    assert entry.runtime_data.forwarder.last_publish_reason == "immediate change"
+    hass.states.async_set(source, "unavailable")
+    await room_report(hass, sensor, 21.70)
+    forwarding_clock.advance(9)
+    hass.states.async_set(source, "heat", ATTRS)
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 3
+    hass.states.async_set(cover, "off")
+    forwarding_clock.advance(11)
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 3
+    hass.states.async_set(cover, "on")
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_forwarding_suspension_diagnostics_and_cleanup(instance, forwarding_clock):
+    hass = instance.hass
+    entry, source, sensor, cover = await add_forwarding(instance, "on")
+    await room_report(hass, sensor, 70.52, "°F", restored=True)
+    instance.publish.assert_not_awaited()
+    await room_report(hass, sensor, 70.52, "°F")
+    instance.publish.assert_not_awaited()
+    await room_report(hass, sensor, 70.52, "°F")
+    assert json.loads(instance.publish.await_args.args[2]) == {"external_measured_room_sensor": 2140}
+    forwarding_clock.advance(10)
+    await room_report(hass, sensor, 70.52, "°F")
+    forwarding_clock.advance(29.99)
+    await room_report(hass, sensor, "unavailable")
+    forwarding_clock.advance(30)
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 1
+    instance.connection[0](False)
+    await room_report(hass, sensor, 21.4)
+    instance.connection[0](True)
+    hass.states.async_set(cover, "unknown")
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 1
+    data = await async_get_config_entry_diagnostics(hass, entry)
+    snapshot = data["external_temperature"]
+    assert snapshot["suspension_reason"] == "unknown_cover_mode"
+    assert snapshot["last_published_c"] == 21.4
+    assert snapshot["physical_delivery_confirmed"] is False
+    assert all(private not in json.dumps(data) for private in (source, sensor, cover, "mock/test_trv", entry.entry_id))
+    assert instance.publish.await_count == 1
+    hass.states.async_set(cover, "on")
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 2
+    await hass.config_entries.async_remove(entry.entry_id)
+    assert not instance.connection
+    assert all(t.cancelled for t in forwarding_clock.timers)
+    await room_report(hass, sensor, 22)
+    assert instance.publish.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_forwarding_shared_sensor_and_reload_pending(instance, forwarding_clock):
+    hass = instance.hass
+    entry, _, sensor, _ = await add_forwarding(instance)
+    _, _, _, _ = await add_forwarding(instance, "on", name="second", ieee="0x0011223344556688", sensor=sensor)
+    disabled, _, _, _ = await add_forwarding(instance, name="disabled", ieee="0x0011223344556699", sensor=sensor, enabled=False)
+    assert (await async_get_config_entry_diagnostics(hass, disabled))["external_temperature"]["status"] == "disabled"
+    await room_report(hass, sensor, 21)
+    forwarding_clock.advance(5)
+    await room_report(hass, sensor, 21.1)
+    assert [c.args[1] for c in instance.publish.await_args_list].count("mock/test_trv/set") == 1
+    assert [c.args[1] for c in instance.publish.await_args_list].count("mock/second/set") == 2
+
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def pending(_hass, topic, *_args, **_kwargs):
+        if topic == "mock/test_trv/set":
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+    instance.publish.side_effect = pending
+    hass.states.async_set(sensor, "22", {"unit_of_measurement": "°C"})
+    await asyncio.wait_for(started.wait(), 3)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await asyncio.wait_for(cancelled.wait(), 3)
+    await hass.async_block_till_done()
+    instance.publish.reset_mock(side_effect=True)
+    await room_report(hass, sensor, 22)
+    instance.publish.assert_awaited_once_with(hass, "mock/test_trv/set", '{"external_measured_room_sensor": 2200}', qos=0, retain=False)
+
+
+@pytest.mark.parametrize(("value", "unit", "expected"), [
+    ("21.416", "°C", 2142), ("294.55", "K", 2140), ("35", "°C", 3500),
+    ("35.001", "°C", None), ("-80", "°C", None), ("-79.999", "°C", None),
+    ("-80.1", "°C", None), ("-79.99", "°C", -7999), ("nan", "°C", None),
+    ("inf", "°C", None), ("21", "%", None), ("21", None, None),
+])
+def test_forwarding_native_value_validation(value, unit, expected):
+    assert centidegrees(State("sensor.example", value, {"unit_of_measurement": unit})) == expected
+
+
+@pytest.mark.asyncio
+async def test_forwarding_enablement_and_topic_recovery(instance, forwarding_clock):
+    hass = instance.hass
+    ieee = "0x0011223344556677"
+    _, source, register = add_source(instance, "example", ieee)
+    sensor = register("sensor", "room", device_class="temperature").entity_id
+    hass.states.async_set(register("switch", "radiator_covered").entity_id, "on")
+    entry = (await flow(hass, source, external_sensor=sensor))["result"]
+    await room_report(hass, sensor, 21)
+    instance.publish.assert_not_awaited()
+
+    options = await hass.config_entries.options.async_init(entry.entry_id)
+    options = await hass.config_entries.options.async_configure(options["flow_id"], {"forward_external_temperature": True})
+    assert options["errors"] == {"external_sensor": "forwarding_requires_sensor"}
+    options = await hass.config_entries.options.async_configure(
+        options["flow_id"], {"forward_external_temperature": True, "external_sensor": sensor},
+    )
+    assert options["type"] == FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    advertise(instance, source, ieee, "mock/example")
+    await hass.async_block_till_done()
+    instance.publish.assert_not_awaited()  # No seed from the already-present state.
+
+    topic = f"ha/custom/device/{ieee}/config"
+    listener = instance.subscriptions[topic]
+    listener(SimpleNamespace(topic=topic, payload=json.dumps({
+        "uniq_id": source.unique_id, "temp_stat_t": "mock/other",
+        "temp_cmd_t": f"mock/other/set/{MANUAL_COMMAND}",
+    })))
+    await room_report(hass, sensor, 21)
+    instance.publish.assert_not_awaited()
+    listener(SimpleNamespace(topic=topic, payload=""))
+    await hass.async_block_till_done()
+    instance.publish.assert_awaited_once()
+    assert instance.publish.await_args.args[1] == "mock/example/set"
+
+
+@pytest.mark.asyncio
+async def test_forwarding_failed_attempt_and_immediate_refresh_reset(instance, forwarding_clock):
+    hass = instance.hass
+    entry, _, sensor, _ = await add_forwarding(instance, "on")
+    await room_report(hass, sensor, 21)
+    forwarding_clock.advance(2)
+    instance.publish.side_effect = HomeAssistantError("mock broker error")
+    await room_report(hass, sensor, 21.5)
+    forwarder = entry.runtime_data.forwarder
+    assert forwarder.diagnostics()["last_published_c"] == 21
+    assert forwarder.diagnostics()["suspension_reason"] == "publish_failed"
+    await room_report(hass, sensor, 21.5)
+    assert instance.publish.await_count == 2
+    instance.publish.side_effect = None
+    forwarding_clock.advance(7)
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 3
+    assert forwarder.last_publish_reason == "immediate change"
+    forwarding_clock.advance(20)
+    await room_report(hass, sensor, 21.5)
+    forwarding_clock.advance(30)
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 3
+    forwarding_clock.advance(37)
+    await hass.async_block_till_done()
+    assert instance.publish.await_count == 4
+    assert forwarder.last_publish_reason == "periodic refresh"
 
 
 @pytest.mark.asyncio

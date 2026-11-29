@@ -19,6 +19,7 @@ from .const import (
     AUTOMATIC,
     CONF_DIAGNOSTICS,
     CONF_EXTERNAL,
+    CONF_FORWARD,
     CONF_HEATING_BLOCK,
     CONF_SOURCE,
     CONF_STRATEGY,
@@ -43,6 +44,7 @@ def schema(sources: list[str] | None = None) -> probatio.Schema:
         probatio.Optional(CONF_EXTERNAL): selector.EntitySelector(
             selector.EntitySelectorConfig(filter=[selector.EntityFilterSelectorConfig(domain="sensor", device_class="temperature")])
         ),
+        probatio.Required(CONF_FORWARD, default=False): selector.BooleanSelector(),
         probatio.Required(CONF_STRATEGY, default=AUTOMATIC): selector.SelectSelector(
             selector.SelectSelectorConfig(options=[AUTOMATIC, SCHEDULED, MANUAL], translation_key="strategy")
         ),
@@ -59,7 +61,7 @@ def validate_options(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict[st
     """Validate optional fields and store sensor UUID instead of its name."""
     options = {
         key: data[key]
-        for key in (CONF_STRATEGY, CONF_VALVE, CONF_HEATING_BLOCK, CONF_DIAGNOSTICS)
+        for key in (CONF_STRATEGY, CONF_VALVE, CONF_HEATING_BLOCK, CONF_DIAGNOSTICS, CONF_FORWARD)
         if key in data
     }
     errors = {}
@@ -80,6 +82,8 @@ def validate_options(hass: HomeAssistant, data: dict[str, Any]) -> tuple[dict[st
             errors[CONF_EXTERNAL] = "invalid_sensor"
         else:
             options[CONF_EXTERNAL] = item.id
+    if data.get(CONF_FORWARD) and not data.get(CONF_EXTERNAL):
+        errors[CONF_EXTERNAL] = "forwarding_requires_sensor"
     return options, errors
 
 

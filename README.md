@@ -77,18 +77,46 @@ Block reporting uses the latest valid state from the available native entity, wh
 
 Both diagnostic binary sensors are opt-in: because SAT searches by **device**, they can be discovered even if SAT still references the original climate. If an existing enabled binary sensor already matches SAT's discovery rules, the adapter reuses it by not adding a second one.
 
-There is no room grouping, setpoint synchronization, external-temperature forwarding, load balancing, boiler control or management of any other Danfoss feature. Existing blueprints and heating integrations keep those responsibilities.
+There is no room grouping, setpoint synchronization, load balancing, or boiler control. Existing blueprints and heating integrations keep those responsibilities.
+
+## External room temperature forwarding (v0.2)
+
+Select a registered room-temperature sensor, then opt in to **Forward external room temperature to thermostat**. This defaults to off, including for existing entries. The sensor can still be exposed to SAT independently. The thermostat continues to regulate itself; the adapter neither compensates its setpoint nor writes `radiator_covered`. The adapter reads that mode from the native Zigbee2MQTT switch; keep the switch enabled. Enable Zigbee2MQTT device availability so the native climate reflects both bridge and device availability. Without device availability reporting, a silent valve cannot be detected by the adapter.
+
+| Mode | Minimum interval for a ≥0.10 °C change | Immediate change | Refresh even if unchanged | Native fallback |
+| --- | --- | --- | --- | --- |
+| Exposed | 30 min | ≥0.50 °C | 175 min | 180 min |
+| Covered | 5 min | ≥0.50 °C | 30 min | 35 min |
+
+Changes are measured against the last published value in integer centidegrees. The ≥0.50 °C shortcut deliberately preserves the blueprint's behavior even though it can exceed Danfoss's normal update frequency. The adapter sends Celsius ×100 on the existing validated device topic, without retention. Each thermostat has its own schedule even when sharing a sensor. Forwarding continues independently of heating-system availability in v0.2.
+
+After setup or reload, the adapter waits for a new HA sensor observation instead of seeding from the existing state. Changed and identical reports count; restored states and metadata-only changes do not. Measurements older than 25 minutes are not forwarded. A sensor that reports only on numeric change may therefore go stale. HA can still receive cached upstream data as a new report; its timestamps are not proof of a physical measurement. Similarly, the cover switch can retain a cached value after a valve reset.
+
+Missing or stale measurements, missing prerequisites, and offline devices suspend publishing. The valve falls back to native regulation when its own timer expires; the adapter never writes `-8000` or substitutes local temperature. Recovery uses the latest valid observation without replaying missed intervals. MQTT errors are retried no sooner than the normal interval. MQTT publish completion (or a Zigbee2MQTT echo) is not confirmation of delivery. Zigbee2MQTT may still deliver an already queued command after forwarding stops.
+
+**Migrate one thermostat at a time:** disable that thermostat's existing forwarding blueprint, enable forwarding in Ally Enhanced, and verify. To roll back, disable Ally Enhanced forwarding before re-enabling the blueprint. Never run both writers for one thermostat. Neither step requires changing SAT or radiator cover mode.
+
+Home Assistant's **Download diagnostics** returns a redacted snapshot with forwarding status, measurement age, the last MQTT publish and attempt, and the next evaluation. It adds no entities, climate attributes, or persistent storage.
 
 ## Verification
 
 ### Zigbee2MQTT compatibility
 
 - The [26.125.0 Danfoss converter](https://github.com/Koenkk/zigbee-herdsman-converters/blob/v26.125.0/src/devices/danfoss.ts) adds diagnostic status reporting and newer exposes, including `heating_system_mode`, heat limits and `idle` as the adaptation control enum. Its setpoint path still uses types 1 (manual) and 0 (scheduled), but now sends **two** Zigbee commands internally for the manual key, versus one on 26.12.0. The adapter publishes one MQTT command. Updated `running_state` uses `danfossOutputStatus` when included, otherwise `danfossHeatRequired` when included. Cached MQTT properties are not evidence of a current expose or of a fresh report; see [the 2.14.3 state publisher](https://github.com/Koenkk/zigbee2mqtt/blob/2.14.3/lib/controller.ts).
-- External-temperature forwarding and load balancing are outside this integration's scope. Zigbee2MQTT uses Celsius ×100 for `external_measured_room_sensor`; `load_room_mean` is writable, while `load_estimate` is read-only. The adapter does not change these entities or their settings.
+- Zigbee2MQTT uses Celsius ×100 for `external_measured_room_sensor`. Load balancing remains out of scope: the adapter does not write `load_room_mean` or change its settings.
 
 ### Future research: heating system mode (no adapter action)
 
 [Danfoss eTRV Feature Catalogue](https://assets.danfoss.com/documents/latest/602270/AU417130778872en-000201.pdf) §2.7 says `auto_system` goes into Boiler Mode for 48 hours after receiving `HeatAvailable=False`; `boiler_heating` forces that mode, and `default_heating` forces normal regulation. Boiler Mode cuts off the TRV heat request above room setpoint with documented −0.5 K hysteresis; covered mode uses the external measured room temperature. Normal PID behaviour can request heat near or above setpoint to prevent cooling. `heat_required` is a native request for warm water; `heat_available` is a gateway input, not independently measured boiler availability. The adapter does not use either signal to control heating.
+
+**v0.4 roadmap:** investigate seasonal forwarding suspension so a summer/winter automation can communicate heating availability once. Evaluate native `heat_available` only after verifying its effects on regulation, heat requests, and Boiler Mode. No mechanism is committed to yet.
+
+### Planned hardware validation (separate approval)
+
+1. Establish the blueprint's baseline write frequency. Test one valve at a time with one writer, then repeat in both native modes. Record MQTT times separately from Zigbee write responses and explicit, controlled readbacks; do not count optimistic echoes or cached values as proof of receipt.
+2. Verify that identical writes extend expiry. Measure command-to-device latency through sleep/check-in and packet loss, and confirm whether the five-minute margin works for both modes without adding traffic.
+3. Stop source reporting, observe fallback at the native timeout, then resume with the same numeric temperature and verify recovery. Repeat after a controlled thermostat reset to check cover mode, retained state, and external input behavior.
+4. Verify native regulation responds to changed external measurements in covered and exposed modes without setpoint compensation. Compare actual Zigbee write counts with the baseline before expanding the pilot.
 
 ### Automated validation
 
