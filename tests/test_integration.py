@@ -1305,9 +1305,8 @@ async def test_latest_known_demand_and_regulation(instance, monkeypatch):
     demand = register("sensor", "pi_heating_demand").entity_id
     window = register("sensor", "window_open_internal").entity_id
     external = register("switch", "switch_window_open_external").entity_id
-    adaptation = register("sensor", "adaptation_run_status").entity_id
     status = register("sensor", "system_status_code").entity_id
-    for entity_id, value in ((demand, "30"), (window, "closed"), (external, "off"), (adaptation, "found"), (status, "ok")):
+    for entity_id, value in ((demand, "30"), (window, "closed"), (external, "off"), (status, "ok")):
         hass.states.async_set(entity_id, value)
     entry = (await flow(hass, source, diagnostics=True, valve_position=True))["result"]
     linked = entities(hass, entry)
@@ -1355,11 +1354,6 @@ async def test_latest_known_demand_and_regulation(instance, monkeypatch):
     assert hass.states.get(valve).state == "off"
     await update(external, "off")
     assert hass.states.get(climate).attributes["current_valve_position"] == 46
-    for adapting in ("in_progress", "lost_in_progress"):
-        await update(adaptation, adapting)
-        assert "current_valve_position" not in hass.states.get(climate).attributes
-        await update(adaptation, "found")
-        assert hass.states.get(climate).attributes["current_valve_position"] == 46
     for invalid in ("nan", "inf", "unknown", "unavailable", "-1", "101"):
         await update(demand, invalid)
         assert "current_valve_position" not in hass.states.get(climate).attributes
@@ -1380,6 +1374,68 @@ async def test_latest_known_demand_and_regulation(instance, monkeypatch):
     await hass.async_block_till_done()
     assert hass.states.get(climate).attributes["current_valve_position"] == 0
     assert hass.states.get(window_diag).state == "off"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("active", "terminal", "restored"), [
+    ("in_progress", "found", "0"),
+    ("lost_in_progress", "lost", "42"),
+])
+async def test_adaptation_demand_follows_native_action(instance, active, terminal, restored):
+    hass = instance.hass
+    _, source, register = add_source(instance, "trv_a", "0x0011223344556677")
+    demand = register("sensor", "pi_heating_demand").entity_id
+    adaptation = register("sensor", "adaptation_run_status").entity_id
+    hass.states.async_set(demand, "7")
+    entry = (await flow(hass, source, valve_position=True))["result"]
+    climate = entities(hass, entry)["climate"].entity_id
+
+    def assert_demand(expected, action):
+        attrs = hass.states.get(climate).attributes
+        assert attrs.get("current_valve_position") == expected
+        assert attrs.get("hvac_action") == action
+
+    assert_demand(7, "heating")
+    hass.states.async_set(adaptation, active)
+    await hass.async_block_till_done()
+    assert_demand(100, "heating")
+    reported = hass.states.get(climate).last_reported
+    for value in ("unavailable", "nan", restored):
+        hass.states.async_set(demand, value)
+        await hass.async_block_till_done()
+        assert_demand(100, "heating")
+        assert hass.states.get(climate).last_reported == reported
+
+    for action, expected, mirrored in (
+        ("idle", 0, "idle"), (None, None, None), ("unknown", None, None),
+        ("cooling", None, "cooling"), ("heating", 100, "heating"),
+    ):
+        attrs = {key: value for key, value in ATTRS.items() if key != "hvac_action"}
+        if action is not None:
+            attrs["hvac_action"] = action
+        hass.states.async_set(source.entity_id, "heat", attrs)
+        await hass.async_block_till_done()
+        assert_demand(expected, mirrored)
+
+    instance.connection[0](False)
+    assert_demand(None, "heating")
+    instance.connection[0](True)
+    assert_demand(100, "heating")
+    hass.states.async_set(source.entity_id, "unavailable", ATTRS)
+    await hass.async_block_till_done()
+    assert hass.states.get(climate).state == STATE_UNAVAILABLE
+    assert "current_valve_position" not in hass.states.get(climate).attributes
+    hass.states.async_set(source.entity_id, "heat", ATTRS)
+    await hass.async_block_till_done()
+    assert_demand(100, "heating")
+
+    hass.states.async_set(adaptation, terminal)
+    await hass.async_block_till_done()
+    assert_demand(float(restored), "heating")
+    hass.states.async_set(source.entity_id, "heat", {**ATTRS, "hvac_action": "idle"})
+    await hass.async_block_till_done()
+    assert_demand(float(restored), "idle")
+    instance.command.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1578,7 +1634,13 @@ async def test_native_heating_block_transitions(instance):
     await update(demand, "42")
     for adapting in ("in_progress", "lost_in_progress"):
         await update(adaptation, adapting)
-        assert_signals("mounted_mode", None)
+        assert_signals("mounted_mode", 100)
+    await update(mounted, "off")
+    assert_signals("window", 100)
+    await update(source, "heat", {**ATTRS, "hvac_action": "idle"})
+    assert_signals("window", 0)
+    await update(source, "heat", ATTRS)
+    await update(mounted, "on")
     await update(adaptation, "found")
     assert_signals("mounted_mode", 42)
 
@@ -1602,7 +1664,7 @@ async def test_native_heating_block_transitions(instance):
     await update(demand, "0")
     assert_signals(None, 0)
     await update(adaptation, "in_progress")
-    assert_signals(None, None)
+    assert_signals(None, 100)
     await update(adaptation, "found")
     await update(fault, "motor_error,encoder_jammed")
     assert_signals(None, 0)
@@ -1615,6 +1677,7 @@ async def test_heating_block_option_and_existing_entries(instance):
     _, source, register = add_source(instance, "trv_a", "0x0011223344556677")
     mounted = register("binary_sensor", "mounted_mode_active")
     demand = register("sensor", "pi_heating_demand")
+    adaptation = register("sensor", "adaptation_run_status")
     hass.states.async_set(mounted.entity_id, "on")
     hass.states.async_set(demand.entity_id, "55")
     entry = (await flow(hass, source))["result"]
@@ -1626,6 +1689,12 @@ async def test_heating_block_option_and_existing_entries(instance):
     attrs = hass.states.get(climate).attributes
     assert attrs["heating_blocked_by"] == "mounted_mode"
     assert "current_valve_position" not in attrs
+    reported = hass.states.get(climate).last_reported
+    hass.states.async_set(adaptation.entity_id, "in_progress")
+    await hass.async_block_till_done()
+    assert "current_valve_position" not in hass.states.get(climate).attributes
+    assert hass.states.get(climate).last_reported == reported
+    hass.states.async_set(adaptation.entity_id, "found")
 
     form = await hass.config_entries.options.async_init(entry.entry_id)
     result = await hass.config_entries.options.async_configure(
@@ -1809,6 +1878,17 @@ async def test_installed_sat_valve_arbitration(instance):
         room.climate_state = hass.states.get(climate)
         assert room.valve_position == expected_position
         assert room.requires_heat is expected_heat
+
+    adaptation = register("sensor", "adaptation_run_status").entity_id
+    hass.states.async_set(adaptation, "in_progress")
+    for action, expected_position, expected_heat in (("idle", 0, False), ("heating", 100, True)):
+        hass.states.async_set(source.entity_id, "heat", {**ATTRS, "hvac_action": action})
+        await hass.async_block_till_done()
+        room.climate_state = hass.states.get(climate)
+        assert room.valve_position == expected_position
+        assert room.requires_heat is expected_heat
+        assert room.is_calling is expected_heat
+    hass.states.async_set(adaptation, "found")
 
     window = register("sensor", "window_open_internal")
     mounted = register("binary_sensor", "mounted_mode_active")

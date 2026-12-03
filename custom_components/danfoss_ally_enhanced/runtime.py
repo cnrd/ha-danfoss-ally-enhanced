@@ -3,6 +3,7 @@
 from collections.abc import Callable
 
 from homeassistant.components import mqtt
+from homeassistant.components.climate import ATTR_HVAC_ACTION, HVACAction
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_RESTORED,
@@ -299,12 +300,16 @@ class Thermostat:
         return None
 
     def valve_demand(self) -> float | None:
-        """Return the latest valid native PI heating demand."""
-        if (
-            not self._mqtt_connected
-            or not self.state(CONF_SOURCE)
-            or self.text("adaptation") in {"in_progress", "lost_in_progress"}
-        ):
+        """Return native PI demand, or binary operating demand during adaptation."""
+        if not self._mqtt_connected or not (source := self.state(CONF_SOURCE)):
             return None
+        if self.text("adaptation") in {"in_progress", "lost_in_progress"}:
+            match source.attributes.get(ATTR_HVAC_ACTION):
+                case HVACAction.HEATING:
+                    return 100.0
+                case HVACAction.IDLE:
+                    return 0.0
+                case _:
+                    return None
         value = number(self.text("demand"))
         return value if value is not None and 0 <= value <= 100 else None
